@@ -1,4 +1,5 @@
 import type { Browser } from "puppeteer";
+import { FORTNITE_GG_LIVE_BR_SEASON_SELECTOR } from "./fortniteSeason";
 
 /** Keep source cookies and page state separate from rendering and other fetches. */
 export async function fetchFortniteGgBrowserHtml(browser: Browser, url: string): Promise<string> {
@@ -17,14 +18,13 @@ export async function fetchFortniteGgBrowserHtml(browser: Browser, url: string):
         const isCountdown = pathname.startsWith("/season-countdown");
         const selector = pathname.startsWith("/sprites/") && pathname !== "/sprites/"
             ? ".sprite-detail-panel"
-            : pathname.startsWith("/sprites") ? ".sprite-card" : "#big-countdown";
-        const expected = isCountdown ? "#big-countdown or a Chapter/Season page title" : selector;
+            : pathname.startsWith("/sprites") ? ".sprite-card" : `#big-countdown, ${FORTNITE_GG_LIVE_BR_SEASON_SELECTOR}`;
+        const expected = isCountdown ? `${selector} or a Chapter/Season page title` : selector;
         try {
             await page.waitForFunction((expectedSelector: string, countdownPage: boolean) => {
                 if (/just a moment|verify you are human|checking your browser/i.test(document.title)) return false;
-                if (countdownPage) return !!document.querySelector(expectedSelector)
-                    || /chapter\s*\d+\s*season/i.test(document.title);
-                return !!document.querySelector(expectedSelector);
+                return !!document.querySelector(expectedSelector)
+                    || (countdownPage && /chapter\s*\d+\s*[,:-]?\s*season/i.test(document.title));
             }, { timeout: 30_000 }, selector, isCountdown);
         } catch {
             throw new Error(`Fortnite.GG source unavailable at ${url}: HTTP ${response?.status() ?? "unknown"}, page "${await page.title()}"; expected ${expected}.`);

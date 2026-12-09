@@ -23,6 +23,7 @@ export type FortniteGgHtmlValidator = (html: string) => boolean;
 
 const FORTNITE_GG_COUNTDOWN_URL = "https://fortnite.gg/season-countdown";
 const FORTNITE_GG_SPRITES_URL = "https://fortnite.gg/sprites";
+export const FORTNITE_GG_LIVE_BR_SEASON_SELECTOR = '.sc-hist[data-mode="br"] .sc-group .sc-card.live[id^="s-br-"]';
 const CACHE_TTL_MS = 15 * 60 * 1000;
 const requestHeaders = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36",
@@ -101,17 +102,21 @@ export type FortniteGgCountdownData = {
     chapter: number;
     season: string;
     displayName: string;
+    seasonKey?: string;
     endsAt?: string;
 };
 
 export function parseFortniteGgCountdownHtml(countdownHtml: string): FortniteGgCountdownData {
-    const title = cheerio.load(countdownHtml)("title").first().text();
-    const parsed = parseSeasonLabel(title);
-    if (!parsed) throw new Error("fortnite.gg season countdown had no current season title.");
-
     const $ = cheerio.load(countdownHtml);
-    const target = $("#big-countdown").first().attr("data-target")
-        || countdownHtml.match(/id=['"]big-countdown['"][^>]*data-target=['"](\d+)['"]/i)?.[1];
+    const liveSeason = $(FORTNITE_GG_LIVE_BR_SEASON_SELECTOR);
+    const seasonKey = liveSeason.length === 1 ? liveSeason.attr("id")?.match(/^s-br-(\d+)$/)?.[1] : undefined;
+    const parsed = seasonKey
+        ? parseSeasonLabel(`${liveSeason.closest(".sc-group").find("h3").first().text()} ${liveSeason.find("h4").first().text()}`)
+        : parseSeasonLabel($("title").first().text());
+    if (!parsed) throw new Error("Fortnite.GG countdown had no identifiable current Battle Royale season.");
+
+    const target = $('.sc-hero[data-mode="br"] .sc-cd[data-end]').first().attr("data-end")
+        || $("#big-countdown").first().attr("data-target");
     const targetNumber = target ? Number(target) : NaN;
     const timestamp = Number.isFinite(targetNumber) && targetNumber > 0
         ? targetNumber < 1_000_000_000_000 ? targetNumber * 1000 : targetNumber
@@ -122,13 +127,14 @@ export function parseFortniteGgCountdownHtml(countdownHtml: string): FortniteGgC
         chapter: parsed.chapter,
         season: parsed.season,
         displayName: `Chapter ${parsed.chapter} Season ${parsed.season}`,
+        ...(seasonKey ? { seasonKey } : {}),
         ...(endsAt ? { endsAt } : {})
     };
 }
 
 export function parseFortniteGgSeasonFilter(
     spritesHtml: string,
-    currentSeason: { chapter: number; season: string },
+    currentSeason: { chapter: number; season: string; seasonKey?: string },
     fallbackContext?: FortniteSeasonContext
 ): { seasonKey: string; chapter: number; season: string } | undefined {
     const $ = cheerio.load(spritesHtml);
@@ -145,11 +151,16 @@ export function parseFortniteGgSeasonFilter(
             || ""
         ).trim();
         const season = optionLabel?.season || normalizeSeason($(element).text());
-        if (!selectedOption && seasonKey && chapter === currentSeason.chapter && normalizeSeason(season) === normalizeSeason(currentSeason.season)) {
-            selectedOption = { seasonKey, chapter, season };
+        const matches = currentSeason.seasonKey
+            ? seasonKey === currentSeason.seasonKey
+            : chapter === currentSeason.chapter && normalizeSeason(season) === normalizeSeason(currentSeason.season);
+        if (!selectedOption && seasonKey && matches) {
+            selectedOption = currentSeason.seasonKey
+                ? { seasonKey, chapter: currentSeason.chapter, season: currentSeason.season }
+                : { seasonKey, chapter, season };
         }
     });
-    if (!selectedOption && fallbackContext?.seasonKey && fallbackContext.id === seasonId(currentSeason.chapter, currentSeason.season)) {
+    if (!selectedOption && !currentSeason.seasonKey && fallbackContext?.seasonKey && fallbackContext.id === seasonId(currentSeason.chapter, currentSeason.season)) {
         selectedOption = {
             seasonKey: fallbackContext.seasonKey,
             chapter: currentSeason.chapter,
@@ -189,7 +200,7 @@ async function fetchFortniteGgSeason(
     const activeSeason = parseActiveFortniteGgSeason(listHtml);
     if (activeSeason) return activeSeason;
 
-    // Older layouts need the countdown title to disambiguate the season list.
+    // The generic Current tab and older lists need the countdown to identify the season.
     const countdownHtml = await fetchFortniteGgHtml(FORTNITE_GG_COUNTDOWN_URL, browserFallback);
     const parsed = parseFortniteGgCountdownHtml(countdownHtml);
     // This is the same season key the fortnite.gg client uses when its Season

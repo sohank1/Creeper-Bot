@@ -1,6 +1,6 @@
 {
   "name": "creeper-bot",
-  "version": "4.0.70",
+  "version": "4.0.71",
   "engines": {
     "node": "22.x"
   },

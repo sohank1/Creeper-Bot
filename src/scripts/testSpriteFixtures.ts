@@ -4,7 +4,7 @@ import { createHash } from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { fetchFortniteGgHtml, parseActiveFortniteGgSeason, parseFortniteGgCountdownHtml, parseFortniteGgSeasonFilter } from "../Fortnite/FortniteSprites/fortniteSeason";
+import { fetchFortniteGgHtml, parseActiveFortniteGgSeason, parseFortniteGgCountdownHtml, parseFortniteGgSeasonFilter, resolveCurrentFortniteSeason } from "../Fortnite/FortniteSprites/fortniteSeason";
 import { archiveCurrentSpriteSnapshot, archiveSpriteSnapshot, verifySpriteArchive } from "../Fortnite/FortniteSprites/spriteArchive";
 import { backupSpriteArchive, backupSpriteHistory, B2Request } from "../Fortnite/FortniteSprites/spriteArchiveBackup";
 import { buildTrackedSpriteMessageEditPayload } from "../Fortnite/FortniteSprites/spriteMessage";
@@ -75,7 +75,7 @@ async function testSeasonFixtures() {
 
     const reversedCountdown = parseFortniteGgCountdownHtml(
         readFixture("fortnite-gg-season-countdown.html").replace(
-            "id=\"big-countdown\" data-target=\"1893456000\"",
+            "id=\"big-countdown\" data-target=\"1893456000000\"",
             "data-target=\"1893456000\" id=\"big-countdown\""
         )
     );
@@ -87,6 +87,37 @@ async function testSeasonFixtures() {
         seasonContext("4", "42")
     );
     assert.deepStrictEqual(fallback, { seasonKey: "42", chapter: 7, season: "4" });
+}
+
+async function testInfiniteSeasonCatalog() {
+    const countdownHtml = readFixture("fortnite-gg-season-countdown-infinite.html");
+    const listHtml = `<div id="sprites-season-filters">
+        <div class="filter active" data-sprite-season="current">Current</div>
+        <div class="filter" data-sprite-season="43">C7 MS</div>
+        <div class="filter" data-sprite-season="44">∞ S1</div>
+    </div>`;
+    const originalGet = axios.get;
+    try {
+        axios.get = (async (url: string) => {
+            assert.strictEqual(url, "https://fortnite.gg/season-countdown");
+            return { data: countdownHtml };
+        }) as typeof axios.get;
+        assert.deepStrictEqual(await resolveCurrentFortniteSeason(true, undefined, undefined, listHtml), {
+            id: "chapter-8-season-1",
+            chapter: 8,
+            season: "1",
+            displayName: "Chapter 8 Season 1",
+            seasonKey: "44",
+            endsAt: "2027-03-03T21:00:00.000Z",
+            source: "fortnite-gg",
+            validatedBy: ["fortnite-gg"]
+        });
+        await assert.rejects(resolveCurrentFortniteSeason(
+            true, undefined, undefined, listHtml.replace('data-sprite-season="44"', 'data-sprite-season="45"')
+        ), /had no key for 8\/1/);
+    } finally {
+        axios.get = originalGet;
+    }
 }
 
 async function testFortniteGgBrowserFallbackHook() {
@@ -607,6 +638,7 @@ async function testTrackedMessageRefreshPayload() {
 
 async function main() {
     await testSeasonFixtures();
+    await testInfiniteSeasonCatalog();
     await testFortniteGgBrowserFallbackHook();
     await testModernMiniSeasonCatalog();
     await testChallengeHtmlIsNotInstalled();
