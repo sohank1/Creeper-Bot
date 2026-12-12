@@ -24,6 +24,7 @@ type MapHistoryItem = {
     season: number;
     patch: string;
     releaseDate: string | null;
+    seasonLabel?: string;
     hasImage: boolean;
     imageUrl: string;
     hasPois: boolean;
@@ -32,6 +33,11 @@ type MapHistoryItem = {
 };
 
 const ARCHIVE_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
+
+function hasValidMapLocation(item: { chapter: number; season: number }): boolean {
+    return Number.isInteger(item.chapter) && item.chapter > 0
+        && Number.isInteger(item.season) && item.season > 0;
+}
 
 export class FortniteMap {
     private _data: MapHistoryItem[] = [];
@@ -112,6 +118,9 @@ export class FortniteMap {
     }
 
     private getSeasonName(chapter: number, season: number) {
+        const savedSeasonLabel = this._data.find(item => item.chapter === chapter && item.season === season && item.seasonLabel)?.seasonLabel;
+        if (savedSeasonLabel) return savedSeasonLabel;
+
         let name = `Season ${season}`;
 
         if (chapter === 6) {
@@ -194,15 +203,51 @@ export class FortniteMap {
             const archiveManifest = await loadFortniteArchiveManifest();
             if (archiveManifest) {
                 const dataByVersion = new Map(rawData.map(item => [this.normalizeVersion(item.version), item]));
+                const knownChapters = [
+                    ...rawData.filter(hasValidMapLocation).map(item => item.chapter),
+                    ...archiveManifest.versions.filter(hasValidMapLocation).map(item => item.chapter)
+                ];
+                const inferredNewChapter = Math.max(0, ...knownChapters) + 1;
+                const latestArchiveVersion = archiveManifest.latest
+                    ? this.normalizeVersion(archiveManifest.latest)
+                    : null;
 
                 for (const archiveEntry of archiveManifest.versions) {
                     const normalizedVersion = this.normalizeVersion(archiveEntry.version);
                     const imageUrl = getFortniteArchiveMapImageUrl(archiveEntry);
                     const existing = dataByVersion.get(normalizedVersion);
+                    const hasArchiveLocation = hasValidMapLocation(archiveEntry);
+                    let chapter = archiveEntry.chapter;
+                    let season = archiveEntry.season;
+                    let seasonLabel = existing?.seasonLabel;
+                    let inferredLocation = false;
+
+                    if (!hasArchiveLocation) {
+                        if (existing && hasValidMapLocation(existing)) {
+                            chapter = existing.chapter;
+                            season = existing.season;
+                        } else if (normalizedVersion === latestArchiveVersion && this.parseVersion(normalizedVersion).minor === "00") {
+                            // The archive can publish a new map before it classifies its chapter and season.
+                            chapter = inferredNewChapter;
+                            season = 1;
+                            seasonLabel = `Season ${season} ♾️`;
+                            inferredLocation = true;
+                            if (!this._data.some(item => this.normalizeVersion(item.version) === normalizedVersion)) {
+                                console.warn(`[FortniteMap] Archive version ${archiveEntry.version} has no chapter or season metadata; assigning it to Chapter ${chapter} Season ${season}.`);
+                            }
+                        } else {
+                            dataByVersion.delete(normalizedVersion);
+                            console.warn(`[FortniteMap] Skipping archive version ${archiveEntry.version} because its chapter and season are unknown.`);
+                            continue;
+                        }
+                    }
 
                     if (existing) {
-                        existing.chapter = archiveEntry.chapter;
-                        existing.season = archiveEntry.season;
+                        if (hasArchiveLocation || inferredLocation) {
+                            existing.chapter = chapter;
+                            existing.season = season;
+                        }
+                        if (inferredLocation) existing.seasonLabel = seasonLabel;
                         if (imageUrl) {
                             existing.hasImage = true;
                             existing.imageUrl = imageUrl;
@@ -210,8 +255,9 @@ export class FortniteMap {
                     } else {
                         dataByVersion.set(normalizedVersion, {
                             version: normalizedVersion,
-                            chapter: archiveEntry.chapter,
-                            season: archiveEntry.season,
+                            chapter,
+                            season,
+                            seasonLabel,
                             patch: archiveEntry.path,
                             releaseDate: null,
                             hasImage: Boolean(imageUrl),
@@ -223,13 +269,14 @@ export class FortniteMap {
 
                     if (imageUrl) {
                         const existingImage = this.imageManifest[normalizedVersion];
+                        const mergedEntry = dataByVersion.get(normalizedVersion)!;
                         this.imageManifest[normalizedVersion] = {
                             ...existingImage,
                             archiveVersion: existingImage?.archiveVersion || archiveEntry.version,
                             relativePath: existingImage?.relativePath,
                             sourceUrl: imageUrl,
-                            chapter: archiveEntry.chapter,
-                            season: archiveEntry.season,
+                            chapter: mergedEntry.chapter,
+                            season: mergedEntry.season,
                             downloadedAt: existingImage?.downloadedAt
                         };
                     }
@@ -238,6 +285,14 @@ export class FortniteMap {
                 rawData = Array.from(dataByVersion.values());
                 console.log(`[FortniteMap] Loaded ${archiveManifest.versions.length} versions from the GitHub archive.`);
             }
+
+            rawData = rawData.filter(item => {
+                const hasLocation = hasValidMapLocation(item);
+                if (!hasLocation) {
+                    console.warn(`[FortniteMap] Skipping map version ${item.version} because its chapter and season are unknown.`);
+                }
+                return hasLocation;
+            });
 
             // Deduplicate: normalize versions (dot vs underscore) and keep the underscore variant
             const seenNormalized = new Set<string>();
