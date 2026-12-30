@@ -4,7 +4,7 @@ import { createHash } from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { fetchFortniteGgHtml, parseActiveFortniteGgSeason, parseFortniteGgCountdownHtml, parseFortniteGgSeasonFilter, resolveCurrentFortniteSeason } from "../Fortnite/FortniteSprites/fortniteSeason";
+import { fetchFortniteGgCountdown, fetchFortniteGgHtml, parseActiveFortniteGgSeason, parseFortniteGgCountdownHtml, parseFortniteGgSeasonFilter, resolveCurrentFortniteSeason } from "../Fortnite/FortniteSprites/fortniteSeason";
 import { archiveCurrentSpriteSnapshot, archiveSpriteSnapshot, verifySpriteArchive } from "../Fortnite/FortniteSprites/spriteArchive";
 import { backupSpriteArchive, backupSpriteHistory, B2Request } from "../Fortnite/FortniteSprites/spriteArchiveBackup";
 import { buildTrackedSpriteMessageEditPayload } from "../Fortnite/FortniteSprites/spriteMessage";
@@ -102,7 +102,7 @@ async function testInfiniteSeasonCatalog() {
             assert.strictEqual(url, "https://fortnite.gg/season-countdown");
             return { data: countdownHtml };
         }) as typeof axios.get;
-        assert.deepStrictEqual(await resolveCurrentFortniteSeason(true, undefined, undefined, listHtml), {
+        const expectedSeason = {
             id: "chapter-8-season-1",
             chapter: 8,
             season: "1",
@@ -111,10 +111,37 @@ async function testInfiniteSeasonCatalog() {
             endsAt: "2027-03-03T21:00:00.000Z",
             source: "fortnite-gg",
             validatedBy: ["fortnite-gg"]
-        });
+        };
+        assert.deepStrictEqual(await fetchFortniteGgCountdown(), expectedSeason);
+        assert.deepStrictEqual(await resolveCurrentFortniteSeason(true, undefined, undefined, listHtml), expectedSeason);
         await assert.rejects(resolveCurrentFortniteSeason(
             true, undefined, undefined, listHtml.replace('data-sprite-season="44"', 'data-sprite-season="45"')
         ), /had no key for 8\/1/);
+    } finally {
+        axios.get = originalGet;
+    }
+}
+
+async function testChallengeHtmlIsNotInstalled() {
+    const originalGet = axios.get;
+    try {
+        axios.get = (async () => ({ data: '<title>Just a moment...</title><script>cf-chl-test</script>' })) as typeof axios.get;
+        let fallbackCalls = 0;
+        const html = await fetchFortniteGgHtml("https://fortnite.gg/sprites", async () => {
+            fallbackCalls++;
+            return readFixture("fortnite-gg-sprites-mini-season.html");
+        });
+        assert.strictEqual(fallbackCalls, 1);
+        assert.ok(html.includes("data-sprite-season"));
+        await assert.rejects(fetchFortniteGgHtml("https://fortnite.gg/sprites", async () => '<title>Just a moment...</title>'), /unexpected response/);
+        let humanFallbackCalls = 0;
+        axios.get = (async () => ({ data: '<title>Are you human? - Fortnite.GG</title>' })) as typeof axios.get;
+        const humanHtml = await fetchFortniteGgHtml("https://fortnite.gg/season-countdown", async () => {
+            humanFallbackCalls++;
+            return readFixture("fortnite-gg-season-countdown-infinite.html");
+        });
+        assert.strictEqual(humanFallbackCalls, 1);
+        assert.ok(humanHtml.includes("Infinite Season 1"));
     } finally {
         axios.get = originalGet;
     }
@@ -180,23 +207,6 @@ async function testModernMiniSeasonCatalog() {
         assert.ok(data.families[0].variants.every(v => v.detailStatus === "complete" && v.sourceSeasonKey === "43"));
         assert.strictEqual(requests.filter(url => url.endsWith("/sprites")).length, 1);
         assert.ok(!requests.some(url => url.includes("season-countdown")));
-    } finally {
-        axios.get = originalGet;
-    }
-}
-
-async function testChallengeHtmlIsNotInstalled() {
-    const originalGet = axios.get;
-    try {
-        axios.get = (async () => ({ data: '<title>Just a moment...</title><script>cf-chl-test</script>' })) as typeof axios.get;
-        let fallbackCalls = 0;
-        const html = await fetchFortniteGgHtml("https://fortnite.gg/sprites", async () => {
-            fallbackCalls++;
-            return readFixture("fortnite-gg-sprites-mini-season.html");
-        });
-        assert.strictEqual(fallbackCalls, 1);
-        assert.ok(html.includes("data-sprite-season"));
-        await assert.rejects(fetchFortniteGgHtml("https://fortnite.gg/sprites", async () => '<title>Just a moment...</title>'), /unexpected response/);
     } finally {
         axios.get = originalGet;
     }

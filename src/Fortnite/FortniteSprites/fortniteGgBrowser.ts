@@ -22,7 +22,7 @@ export async function fetchFortniteGgBrowserHtml(browser: Browser, url: string):
         const expected = isCountdown ? `${selector} or a Chapter/Season page title` : selector;
         try {
             await page.waitForFunction((expectedSelector: string, countdownPage: boolean) => {
-                if (/just a moment|verify you are human|checking your browser/i.test(document.title)) return false;
+                if (/just a moment|verify you are human|are you human|checking your browser/i.test(document.title)) return false;
                 return !!document.querySelector(expectedSelector)
                     || (countdownPage && /chapter\s*\d+\s*[,:-]?\s*season/i.test(document.title));
             }, { timeout: 30_000 }, selector, isCountdown);

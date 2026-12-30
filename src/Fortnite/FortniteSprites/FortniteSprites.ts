@@ -1075,6 +1075,10 @@ export class FortniteSprites {
         }
     }
 
+    public getCurrentSeasonContext(): FortniteSeasonContext | null {
+        return this._data?.seasonContext || null;
+    }
+
     public getDiagnostics() {
         return {
             familiesLoaded: this._data?.families.length || 0,
@@ -3083,7 +3087,7 @@ export class FortniteSprites {
      * so the normal Axios path stays fast and a successful fallback browser is
      * kept warm for the rest of the current render/pre-render job.
      */
-    private async fetchFortniteGgHtmlWithBrowser(url: string): Promise<string> {
+    public async fetchFortniteGgHtmlWithBrowser(url: string): Promise<string> {
         let releaseTurn!: () => void;
         const turn = new Promise<void>(resolve => {
             releaseTurn = resolve;

@@ -38,7 +38,7 @@ function isCloudflareChallenge(error: any): boolean {
     const body = String(response?.data || "").toLowerCase();
     return response?.status === 403
         || mitigation === "challenge"
-        || /cf-chl-|just a moment|verify you are human|challenge-platform/.test(body);
+        || /cf-chl-|just a moment|verify you are human|are you human|challenge-platform/.test(body);
 }
 
 function isHtml(value: unknown): value is string {
@@ -46,7 +46,7 @@ function isHtml(value: unknown): value is string {
 }
 
 function isChallengeHtml(html: string): boolean {
-    return /<title[^>]*>\s*Just a moment|cf-chl-|One More Step[\s\S]*security check/i.test(html);
+    return /<title[^>]*>\s*(?:Just a moment|Are you human\?)|cf-chl-|One More Step[\s\S]*security check/i.test(html);
 }
 
 /**
@@ -219,6 +219,42 @@ async function fetchFortniteGgSeason(
         source: "fortnite-gg"
     };
     return candidate;
+}
+
+function isValidCountdownHtml(html: string): boolean {
+    try {
+        parseFortniteGgCountdownHtml(html);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Fetch the live Battle Royale season and end date directly from
+ * Fortnite.GG's countdown page so stats can update even when /sprites skips
+ * the countdown or has not yet added the new season's filter key.
+ */
+export async function fetchFortniteGgCountdown(
+    browserFallback?: FortniteGgHtmlFallback
+): Promise<FortniteSeasonContext> {
+    const countdownHtml = await fetchFortniteGgHtml(
+        FORTNITE_GG_COUNTDOWN_URL,
+        browserFallback,
+        15_000,
+        isValidCountdownHtml
+    );
+    const parsed = parseFortniteGgCountdownHtml(countdownHtml);
+    return {
+        id: seasonId(parsed.chapter, parsed.season),
+        chapter: parsed.chapter,
+        season: parsed.season,
+        displayName: parsed.displayName,
+        ...(parsed.seasonKey ? { seasonKey: parsed.seasonKey } : {}),
+        ...(parsed.endsAt ? { endsAt: parsed.endsAt } : {}),
+        source: "fortnite-gg",
+        validatedBy: ["fortnite-gg"]
+    };
 }
 
 export async function resolveCurrentFortniteSeason(

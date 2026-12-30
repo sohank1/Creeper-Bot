@@ -702,8 +702,9 @@ import * as fs from "fs";
 import spriteData from "../FortniteSprites/spriteData.json";
 // 1. Import registerFont
 import { createCanvas, loadImage, registerFont, CanvasRenderingContext2D } from "@napi-rs/canvas/node-canvas";
-import { registerComponent } from "../../runtimeDiagnostics";
-import { FortniteSeasonContext, resolveCurrentFortniteSeason } from "../FortniteSprites/fortniteSeason";
+import { getComponent, registerComponent } from "../../runtimeDiagnostics";
+import { fetchFortniteGgCountdown, FortniteSeasonContext } from "../FortniteSprites/fortniteSeason";
+import { SPRITE_STORAGE_NAMESPACE } from "../FortniteSprites/spriteStorage";
 import { getFortniteSeasonEmoji, getFortniteSeasonEmojiAssetUrl } from "../fortniteSeasonEmoji";
 import { performance } from "perf_hooks";
 import { recordAutocompleteMetric } from "../../Autocomplete/AutocompleteMetrics";
@@ -757,6 +758,10 @@ export class FortniteStats {
     private static memoryCacheLastFetchTime: number = 0;
     private static memoryCachedSeasonContext: FortniteSeasonContext | null = null;
     private static memorySeasonContextLastFetchTime: number = 0;
+    private static memorySeasonContextIsLive = false;
+    private static memorySeasonContextFetchPromise: Promise<FortniteSeasonContext | null> | null = null;
+    private static readonly SEASON_CACHE_TTL_MS = 15 * 60 * 1000;
+    private static readonly SEASON_RETRY_TTL_MS = 60 * 1000;
     private static seasonEmojiImageCache = new Map<string, ReturnType<typeof loadImage>>();
     private static fortniteProfileImage: any | null = null;
     private static fortniteProfileImageFetchedAt = 0;
@@ -770,8 +775,9 @@ export class FortniteStats {
     constructor(private client: Client) {
         this.playerDirectory = new FortniteStatsDirectory(this.client.user?.id || "");
         registerComponent("fortniteStats", this);
-        void this.fetchSeasonContext();
-        void this.fetchSeasonEndDate();
+        setImmediate(() => {
+            void this.fetchSeasonContext();
+        });
         this.client.on("interactionCreate", (i) => {
             if (i.isAutocomplete()) {
                 if (i.commandName !== "fortnite" || i.options.getSubcommand(false) !== "stats") return;
@@ -803,8 +809,21 @@ export class FortniteStats {
         };
     }
 
+    private parseFutureDate(value: string | Date | null | undefined): Date | null {
+        const parsed = value instanceof Date ? value : new Date(value || "");
+        return !Number.isNaN(parsed.getTime()) && parsed.getTime() > Date.now()
+            ? parsed
+            : null;
+    }
+
+    private isValidSeasonContext(context: unknown): context is FortniteSeasonContext {
+        const candidate = context as FortniteSeasonContext | undefined;
+        return !!candidate?.id && Number.isFinite(candidate.chapter) && !!candidate.season;
+    }
+
     private getPersistedSeasonContext(): FortniteSeasonContext | null {
         const dataPaths = [
+            path.join(process.cwd(), ".cache", "fortnite-sprites", SPRITE_STORAGE_NAMESPACE, "spriteData.json"),
             path.join(process.cwd(), ".cache", "fortnite-sprites", "spriteData.json"),
             path.join(process.cwd(), "src", "Fortnite", "FortniteSprites", "spriteData.json")
         ];
@@ -813,94 +832,120 @@ export class FortniteStats {
             try {
                 if (!fs.existsSync(dataPath)) continue;
                 const parsed = JSON.parse(fs.readFileSync(dataPath, "utf8"));
-                const context = parsed?.seasonContext as FortniteSeasonContext | undefined;
-                if (context?.id && Number.isFinite(context.chapter) && context.season) return context;
+                if (this.isValidSeasonContext(parsed?.seasonContext)) return parsed.seasonContext;
             } catch {
                 // Try the next persisted/bundled source.
             }
         }
 
-        return (spriteData?.seasonContext as FortniteSeasonContext | undefined) || null;
-    }
-
-    private async fetchSeasonContext(): Promise<FortniteSeasonContext | null> {
-        const CACHE_TTL_MS = 15 * 60 * 1000;
-        if (
-            FortniteStats.memoryCachedSeasonContext
-            && (Date.now() - FortniteStats.memorySeasonContextLastFetchTime) < CACHE_TTL_MS
-        ) {
-            return FortniteStats.memoryCachedSeasonContext;
-        }
-
-        try {
-            const season = await resolveCurrentFortniteSeason();
-            FortniteStats.memoryCachedSeasonContext = season;
-            FortniteStats.memorySeasonContextLastFetchTime = Date.now();
-            return season;
-        } catch (error) {
-            console.warn("Failed to fetch Fortnite season context from fortnite.gg.", error);
-        }
-
-        const fallbackContext = this.getPersistedSeasonContext();
-        if (fallbackContext) {
-            FortniteStats.memoryCachedSeasonContext = fallbackContext;
-            FortniteStats.memorySeasonContextLastFetchTime = Date.now();
-            return fallbackContext;
-        }
-
-        return null;
-    }
-
-    private getPersistedSeasonEndDate(): Date | null {
-        const fallbackEndDate = new Date(this.getPersistedSeasonContext()?.endsAt || "");
-        return !Number.isNaN(fallbackEndDate.getTime()) && fallbackEndDate.getTime() > Date.now()
-            ? fallbackEndDate
+        return this.isValidSeasonContext(spriteData?.seasonContext)
+            ? spriteData.seasonContext as FortniteSeasonContext
             : null;
     }
 
-    private async fetchSeasonEndDate(): Promise<Date | null> {
-        const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
-        if (FortniteStats.memoryCachedSeasonEndDate && (Date.now() - FortniteStats.memoryCacheLastFetchTime) < CACHE_TTL_MS) {
-            return FortniteStats.memoryCachedSeasonEndDate;
-        }
+    private getFallbackSeasonContext(): FortniteSeasonContext | null {
+        const fortniteSprites = getComponent<{
+            getCurrentSeasonContext?: () => FortniteSeasonContext | null;
+        }>("fortniteSprites");
+        const liveSpriteContext = fortniteSprites?.getCurrentSeasonContext?.();
+        const persistedContext = this.getPersistedSeasonContext();
 
-        // Use the persisted catalog first so a blocked/slow live page never
-        // delays the actual stats response. The next sprite catalog refresh
-        // updates this value for the following process run.
-        const fallbackEndDate = this.getPersistedSeasonEndDate();
-        if (fallbackEndDate) {
-            FortniteStats.memoryCachedSeasonEndDate = fallbackEndDate;
-            FortniteStats.memoryCacheLastFetchTime = Date.now();
-            return fallbackEndDate;
-        }
-
-        try {
-            const season = await resolveCurrentFortniteSeason();
-            if (season.endsAt) {
-                const parsedSeasonEndDate = new Date(season.endsAt);
-
-                if (!Number.isNaN(parsedSeasonEndDate.getTime()) && parsedSeasonEndDate.getTime() > Date.now()) {
-                    FortniteStats.memoryCachedSeasonEndDate = parsedSeasonEndDate;
-                    FortniteStats.memoryCacheLastFetchTime = Date.now();
-                    return parsedSeasonEndDate;
-                }
+        if (this.isValidSeasonContext(liveSpriteContext)) {
+            if (
+                !this.parseFutureDate(liveSpriteContext.endsAt)
+                && persistedContext
+                && persistedContext.id === liveSpriteContext.id
+                && this.parseFutureDate(persistedContext.endsAt)
+            ) {
+                return { ...liveSpriteContext, endsAt: persistedContext.endsAt };
             }
-        } catch (error) {
-            console.warn("Failed to fetch Fortnite season end date from fortnite.gg.", error);
+            return liveSpriteContext;
         }
 
-        // The live season source is useful for keeping this value current, but
-        // it must not take the stats command down when it is blocked or changes
-        // its markup. The sprite catalog is refreshed from the same season
-        // source and gives us a safe persisted fallback between refreshes.
-        const refreshedFallbackEndDate = this.getPersistedSeasonEndDate();
-        if (refreshedFallbackEndDate) {
-            FortniteStats.memoryCachedSeasonEndDate = refreshedFallbackEndDate;
-            FortniteStats.memoryCacheLastFetchTime = Date.now();
-            return refreshedFallbackEndDate;
+        return persistedContext;
+    }
+
+    private getFortniteGgBrowserFallback(): ((url: string) => Promise<string>) | undefined {
+        const fortniteSprites = getComponent<{
+            fetchFortniteGgHtmlWithBrowser?: (url: string) => Promise<string>;
+        }>("fortniteSprites");
+        if (typeof fortniteSprites?.fetchFortniteGgHtmlWithBrowser !== "function") return undefined;
+        return (url: string) => fortniteSprites.fetchFortniteGgHtmlWithBrowser!(url);
+    }
+
+    private setCachedSeasonContext(context: FortniteSeasonContext | null, isLive: boolean): void {
+        const now = Date.now();
+        FortniteStats.memoryCachedSeasonContext = context;
+        FortniteStats.memorySeasonContextLastFetchTime = now;
+        FortniteStats.memorySeasonContextIsLive = isLive;
+        FortniteStats.memoryCachedSeasonEndDate = this.parseFutureDate(context?.endsAt);
+        FortniteStats.memoryCacheLastFetchTime = now;
+    }
+
+    private isSeasonContextCacheFresh(): boolean {
+        if (!FortniteStats.memoryCachedSeasonContext) return false;
+        const hasFutureEndDate = !!this.parseFutureDate(FortniteStats.memoryCachedSeasonContext.endsAt);
+        const ttl = FortniteStats.memorySeasonContextIsLive && hasFutureEndDate
+            ? FortniteStats.SEASON_CACHE_TTL_MS
+            : FortniteStats.SEASON_RETRY_TTL_MS;
+        return (Date.now() - FortniteStats.memorySeasonContextLastFetchTime) < ttl;
+    }
+
+    private async fetchSeasonContext(): Promise<FortniteSeasonContext | null> {
+        if (this.isSeasonContextCacheFresh()) {
+            return FortniteStats.memoryCachedSeasonContext;
         }
 
-        return null;
+        if (FortniteStats.memorySeasonContextFetchPromise) {
+            return FortniteStats.memorySeasonContextFetchPromise;
+        }
+
+        FortniteStats.memorySeasonContextFetchPromise = (async () => {
+            try {
+                const season = await fetchFortniteGgCountdown(this.getFortniteGgBrowserFallback());
+                this.setCachedSeasonContext(season, true);
+                return season;
+            } catch (error) {
+                console.warn("Failed to fetch Fortnite season countdown from fortnite.gg.", error);
+            }
+
+            const fallbackContext = this.getFallbackSeasonContext();
+            const existingLive = FortniteStats.memorySeasonContextIsLive
+                ? FortniteStats.memoryCachedSeasonContext
+                : null;
+            const existingLiveHasFutureEndDate = !!this.parseFutureDate(existingLive?.endsAt);
+
+            if (existingLive && existingLiveHasFutureEndDate) {
+                const now = Date.now();
+                FortniteStats.memorySeasonContextLastFetchTime = now;
+                FortniteStats.memoryCacheLastFetchTime = now;
+                return existingLive;
+            }
+
+            if (fallbackContext) {
+                this.setCachedSeasonContext(fallbackContext, false);
+                return fallbackContext;
+            }
+
+            if (existingLive) {
+                const now = Date.now();
+                FortniteStats.memorySeasonContextLastFetchTime = now;
+                FortniteStats.memoryCacheLastFetchTime = now;
+                FortniteStats.memoryCachedSeasonEndDate = null;
+                return existingLive;
+            }
+
+            return null;
+        })().finally(() => {
+            FortniteStats.memorySeasonContextFetchPromise = null;
+        });
+
+        return FortniteStats.memorySeasonContextFetchPromise;
+    }
+
+    private async fetchSeasonEndDate(): Promise<Date | null> {
+        const season = await this.fetchSeasonContext();
+        return this.parseFutureDate(season?.endsAt);
     }
 
     private getSeasonEndOrdinalSuffix(day: number): string {
@@ -1885,9 +1930,11 @@ export class FortniteStats {
         }
     }
 
-    private async calcDailyLevelsPerGoal(currentLevel: number): Promise<LevelStats> {
+    private async calcDailyLevelsPerGoal(currentLevel: number, providedSeasonEndDate?: Date | null): Promise<LevelStats> {
         const goals = [150, 200];
-        const seasonEndDate = await this.fetchSeasonEndDate();
+        const seasonEndDate = providedSeasonEndDate === undefined
+            ? await this.fetchSeasonEndDate()
+            : providedSeasonEndDate;
 
         if (!seasonEndDate) {
             return {
@@ -2147,14 +2194,12 @@ export class FortniteStats {
         const progress = Number(bp?.progress);
         const currentLevel = level + (Number.isFinite(progress) ? progress / 100 : 0);
 
-        const [season, levelStats] = await Promise.all([
-            this.fetchSeasonContext(),
-            this.calcDailyLevelsPerGoal(currentLevel),
-        ]);
+        const season = await this.fetchSeasonContext();
+        const seasonEndDate = this.parseFutureDate(season?.endsAt);
+        const levelStats = await this.calcDailyLevelsPerGoal(currentLevel, seasonEndDate);
         const seasonCardLabel = this.getSeasonCardLabel(season);
-        const liveSeasonEndLabel = this.formatSeasonEndShort(season?.endsAt);
         const seasonEndLabel = seasonCardLabel
-            ? liveSeasonEndLabel || this.formatSeasonEndShort(await this.fetchSeasonEndDate())
+            ? this.formatSeasonEndShort(seasonEndDate)
             : null;
 
         // Render at 2x so Discord can scale the existing card down without
