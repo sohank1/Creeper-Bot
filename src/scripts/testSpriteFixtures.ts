@@ -9,7 +9,7 @@ import { archiveCurrentSpriteSnapshot, archiveSpriteSnapshot, verifySpriteArchiv
 import { backupSpriteArchive, backupSpriteHistory, B2Request } from "../Fortnite/FortniteSprites/spriteArchiveBackup";
 import { buildTrackedSpriteMessageEditPayload } from "../Fortnite/FortniteSprites/spriteMessage";
 import { SPRITE_STORAGE_NAMESPACE } from "../Fortnite/FortniteSprites/spriteStorage";
-import { applySpriteHistory, fetchSpriteData, hasReleasedSpriteArtwork, mergeSpriteCatalog, SpriteDataFile, stableSpriteDataJson, updateSpriteHistory, validateSpriteData } from "../Fortnite/FortniteSprites/spriteDataSource";
+import { applySpriteHistory, fetchHistoricalSeasonVariants, fetchSpriteData, hasReleasedSpriteArtwork, mergeSpriteArchiveRefresh, mergeSpriteCatalog, SpriteDataFile, stableSpriteDataJson, updateSpriteHistory, validateSpriteData } from "../Fortnite/FortniteSprites/spriteDataSource";
 import { syncSpriteCatalog } from "../Fortnite/FortniteSprites/spriteSyncService";
 
 const fixtureRoot = path.join(process.cwd(), "test", "fixtures");
@@ -798,12 +798,111 @@ async function testSpawnRatesMasteredCostAndExtraFacts() {
     }
 }
 
+async function testHistoricalArchiveBackfillMerge() {
+    const existing: SpriteDataFile = {
+        fetchedAt: "2026-12-05T00:00:00.000Z",
+        totalSprites: 2,
+        totalLevels: 2,
+        seasonContext: seasonContext("MS", "43"),
+        families: [{
+            key: "chester",
+            displayName: "Chester",
+            effectSummary: "Old effect.",
+            levelScaling: "",
+            location: "Old location",
+            variants: [
+                {
+                    id: 290,
+                    name: "Gold Chester",
+                    rarity: "rare",
+                    chancePercent: 0,
+                    chanceLabel: "0%",
+                    spawnRates: {},
+                    starter: false,
+                    variant: "Gold",
+                    summonCost: 0,
+                    imageUrl: "assets/290-gold-chester.webp",
+                    effectText: "Old effect.",
+                    detailStatus: "complete",
+                    sourceSeasonKey: "43",
+                    introducedSeasonId: "chapter-7-season-ms",
+                    availableSeasonIds: ["chapter-7-season-ms"]
+                },
+                {
+                    id: 299,
+                    name: "Retired Chester",
+                    rarity: "epic",
+                    chancePercent: 0,
+                    chanceLabel: "0%",
+                    spawnRates: {},
+                    starter: false,
+                    variant: "Base",
+                    summonCost: 1500,
+                    imageUrl: "https://fortnite.gg/img/retired.png",
+                    effectText: "Kept from archive.",
+                    detailStatus: "complete",
+                    sourceSeasonKey: "43",
+                    introducedSeasonId: "chapter-7-season-ms",
+                    availableSeasonIds: ["chapter-7-season-ms"]
+                }
+            ]
+        }]
+    };
+
+    const listHtml = `<div class="sprite-card" data-sprite="290" data-season="43" data-rarity="special" data-cost="1800">
+        <a class="sprite-art" href="/sprites/290-gold-chester"><img src="/img/gold-chester.webp"></a>
+        <a class="sprite-name" href="/sprites/290-gold-chester">Gold Chester</a>
+    </div>`;
+
+    const originalGet = axios.get;
+    try {
+        axios.get = (async () => ({
+            data: `<div class="sprite-detail-panel">
+                <div class="sprite-meta"><span class="sprite-pill sprite-rarity-special">special</span><span class="sprite-pill">14.52%</span></div>
+                <p class="sprite-desc">Bonus loot from chests.</p>
+                <p class="sprite-desc-special">Gains Sprite XP 10% faster</p>
+                <div class="sprite-fact"><span>Location</span><b>Spotted near treasure</b></div>
+                <div class="sprite-fact"><span>Variant</span><b>Gold</b></div>
+                <div class="sprite-fact"><span>Mastered Summon Cost</span><b>900</b></div>
+                <div class="sprite-fact"><span>Gold Sprite Chests</span><b>14.52%</b></div>
+                <div class="sprite-fact"><span>Supply Drops</span><b>0.07%</b></div>
+            </div>
+            <div class="sprite-related"><a class="sprite-name">Chester</a></div>`
+        })) as typeof axios.get;
+
+        const fetched = await fetchHistoricalSeasonVariants(listHtml, "43", 0);
+        assert.strictEqual(fetched.discovered, 1);
+        assert.strictEqual(fetched.complete, 1);
+        assert.strictEqual(fetched.partial, 0);
+
+        const merged = mergeSpriteArchiveRefresh(existing, fetched.families, "2026-12-31T02:00:00.000Z");
+        assert.strictEqual(merged.updatedCount, 1);
+        assert.strictEqual(merged.data.totalSprites, 2);
+        const variants = merged.data.families[0].variants;
+        const goldChester = variants.find(v => v.id === 290)!;
+        assert.strictEqual(goldChester.rarity, "special");
+        assert.strictEqual(goldChester.summonCost, 1800);
+        assert.strictEqual(goldChester.masteredSummonCost, 900);
+        assert.strictEqual(goldChester.chanceLabel, "14.52%");
+        assert.strictEqual(goldChester.spawnRates?.goldSpriteChest?.label, "14.52%");
+        assert.strictEqual(goldChester.spawnRates?.supplyDrop?.label, "0.07%");
+        assert.strictEqual(goldChester.specialEffectText, "Gains Sprite XP 10% faster");
+        assert.strictEqual(goldChester.imageUrl, "assets/290-gold-chester.webp");
+        const retired = variants.find(v => v.id === 299)!;
+        assert.strictEqual(retired.name, "Retired Chester");
+        assert.strictEqual(retired.summonCost, 1500);
+    } finally {
+        axios.get = originalGet;
+    }
+}
+
 async function main() {
     await testSeasonFixtures();
     await testInfiniteSeasonCatalog();
     await testFortniteGgBrowserFallbackHook();
     await testModernMiniSeasonCatalog();
     await testSpawnRatesMasteredCostAndExtraFacts();
+    await testHistoricalArchiveBackfillMerge();
     await testChallengeHtmlIsNotInstalled();
     await testRolloverFailuresPreserveCurrentData();
     await testRolloverOrdering();

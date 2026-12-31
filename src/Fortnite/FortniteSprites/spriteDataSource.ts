@@ -91,6 +91,7 @@ type SpriteListItem = {
     chancePercent: number;
     chanceLabel: string;
     starter: boolean;
+    summonCost: number;
     sourceUrl: string;
     imageUrl: string;
     sourceSeasonKey?: string;
@@ -327,6 +328,7 @@ function parseListPage(html: string, seasonKey?: string): { items: SpriteListIte
         const rarity = (pills.find(p => ["rare", "epic", "legendary", "mythic", "special"].includes(p.toLowerCase())) || card.attr("data-rarity") || "rare").toLowerCase() as SpriteRarity;
         const chanceLabel = extractListCardChanceLabel($, card, pills);
         const starter = pills.some(p => p.toLowerCase() === "starter");
+        const summonCost = parseNumber(card.attr("data-cost") || "");
         const sourceSeasonKey = normalizeText(card.attr("data-season")) || undefined;
         const isUnreleased = card.attr("data-unreleased") === "1";
 
@@ -339,6 +341,7 @@ function parseListPage(html: string, seasonKey?: string): { items: SpriteListIte
             chancePercent: parsePercent(chanceLabel),
             chanceLabel,
             starter,
+            summonCost,
             sourceUrl,
             imageUrl,
             sourceSeasonKey,
@@ -409,12 +412,13 @@ async function fetchDetail(item: SpriteListItem, browserFallback?: FortniteGgHtm
         const { spawnRates, consumedFactKeys } = buildSpawnRates(facts);
         const genericRate = parseSpawnRate(resolveFactValue(facts, ["Chance", "Drop Chance", "Spawn Chance", "Spawn Rate"]));
         const detailMetaPills = panel.find(".sprite-meta .sprite-pill").map((_, pill) => normalizeText($(pill).text())).get();
+        const detailRarity = detailMetaPills.find(p => ["rare", "epic", "legendary", "mythic", "special"].includes(p.toLowerCase()))?.toLowerCase() as SpriteRarity | undefined;
         const detailMetaRate = parseSpawnRate(detailMetaPills.find(p => p.includes("%")), true);
         const effectiveFallbackRate = (detailMetaRate && (fallbackRate.percent === 0 || detailMetaRate.percent > 0))
             ? detailMetaRate
             : fallbackRate;
         const primaryRate = selectPrimarySpawnRate(spawnRates, genericRate, effectiveFallbackRate);
-        const summonCost = parseNumber(resolveFactValue(facts, ["Summon Cost"]));
+        const summonCost = parseNumber(resolveFactValue(facts, ["Summon Cost"])) || item.summonCost || 0;
         const masteredSummonCostRaw = resolveFactValue(facts, [
             "Mastered Summon Cost",
             "Master Summon Cost",
@@ -434,6 +438,7 @@ async function fetchDetail(item: SpriteListItem, browserFallback?: FortniteGgHtm
 
         return {
             ...toVariantBase(item),
+            ...(detailRarity ? { rarity: detailRarity } : {}),
             chanceLabel: primaryRate.label,
             chancePercent: primaryRate.percent,
             spawnRates,
@@ -556,6 +561,111 @@ export function validateSpriteData(data: SpriteDataFile) {
             }
         }
     }
+}
+
+export async function fetchSpriteListHtml(browserFallback?: FortniteGgHtmlFallback): Promise<string> {
+    return fetchHtml(SOURCE_URL, browserFallback);
+}
+
+export async function fetchHistoricalSeasonVariants(
+    listHtml: string,
+    seasonKey: string,
+    delayMs = 150,
+    browserFallback?: FortniteGgHtmlFallback
+): Promise<{ families: SpriteFamily[]; discovered: number; complete: number; partial: number }> {
+    const list = parseListPage(listHtml, seasonKey);
+    if (list.items.length === 0) {
+        return { families: [], discovered: 0, complete: 0, partial: 0 };
+    }
+
+    const details = await mapWithConcurrency(list.items, DETAIL_FETCH_CONCURRENCY, async item => {
+        const detail = await fetchDetail(item, browserFallback);
+        if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs));
+        return detail;
+    });
+
+    const complete = details.filter(item => item.detailStatus === "complete").length;
+    return {
+        families: buildFamilies(details),
+        discovered: list.items.length,
+        complete,
+        partial: details.length - complete
+    };
+}
+
+/**
+ * Updates archived sprite metadata with freshly scraped detail fields while
+ * preserving existing variants no longer listed on Fortnite.GG, history
+ * fields, and local image paths.
+ */
+export function mergeSpriteArchiveRefresh(
+    existing: SpriteDataFile,
+    refreshedFamilies: SpriteFamily[],
+    fetchedAt = new Date().toISOString()
+): { data: SpriteDataFile; updatedCount: number } {
+    const refreshedById = new Map<number, { family: SpriteFamily; variant: SpriteVariant }>();
+    for (const family of refreshedFamilies) {
+        for (const variant of family.variants) {
+            refreshedById.set(variant.id, { family, variant });
+        }
+    }
+
+    let updatedCount = 0;
+    const families = existing.families.map(family => {
+        let refreshedFamily: SpriteFamily | undefined;
+        const variants = family.variants.map(variant => {
+            const match = refreshedById.get(variant.id);
+            if (!match || match.variant.detailStatus !== "complete") return variant;
+            refreshedFamily = match.family;
+            updatedCount++;
+            const preserveLocalImage = variant.imageUrl && !variant.imageUrl.startsWith("http");
+            const nextVariant: SpriteVariant = {
+                ...variant,
+                rarity: match.variant.rarity || variant.rarity,
+                chancePercent: match.variant.chancePercent,
+                chanceLabel: match.variant.chanceLabel,
+                spawnRates: match.variant.spawnRates,
+                variant: match.variant.variant || variant.variant,
+                summonCost: match.variant.summonCost > 0 ? match.variant.summonCost : variant.summonCost,
+                ...(match.variant.masteredSummonCost !== undefined
+                    ? { masteredSummonCost: match.variant.masteredSummonCost }
+                    : variant.masteredSummonCost !== undefined ? { masteredSummonCost: variant.masteredSummonCost } : {}),
+                effectText: match.variant.effectText || variant.effectText,
+                ...(match.variant.specialEffectText
+                    ? { specialEffectText: match.variant.specialEffectText }
+                    : variant.specialEffectText ? { specialEffectText: variant.specialEffectText } : {}),
+                ...(match.variant.extraFacts && Object.keys(match.variant.extraFacts).length > 0
+                    ? { extraFacts: match.variant.extraFacts }
+                    : {}),
+                detailStatus: "complete",
+                ...(match.variant.sourceSeasonKey ? { sourceSeasonKey: match.variant.sourceSeasonKey } : {}),
+                imageUrl: preserveLocalImage ? variant.imageUrl : (match.variant.imageUrl || variant.imageUrl)
+            };
+            return nextVariant;
+        });
+
+        return {
+            ...family,
+            effectSummary: refreshedFamily?.effectSummary && refreshedFamily.effectSummary !== "No effect description available."
+                ? refreshedFamily.effectSummary
+                : family.effectSummary,
+            levelScaling: refreshedFamily?.levelScaling || family.levelScaling,
+            location: refreshedFamily?.location && refreshedFamily.location !== "Unknown"
+                ? refreshedFamily.location
+                : family.location,
+            variants
+        };
+    });
+
+    const data: SpriteDataFile = {
+        ...existing,
+        fetchedAt,
+        families,
+        totalSprites: families.reduce((total, family) => total + family.variants.length, 0)
+    };
+    data.contentFingerprint = spriteDataContentFingerprint(data);
+    validateSpriteData(data);
+    return { data, updatedCount };
 }
 
 export async function fetchSpriteData(

@@ -24,8 +24,8 @@ import type { Browser, Page } from "puppeteer";
 import https from "https";
 import { performance } from "perf_hooks";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
-import { applySpriteHistory, fetchSpriteData, hasReleasedSpriteArtwork, mergeSpriteCatalog, mergeSpriteHistories, sanitizeSpriteHistory, SpriteDataFile, SpriteFamily, SpriteHistoryFile, SpriteRarity, SpriteVariant, SpriteVariantName, updateSpriteHistory, validateSpriteData } from "./spriteDataSource";
-import { FortniteSeasonContext } from "./fortniteSeason";
+import { applySpriteHistory, fetchHistoricalSeasonVariants, fetchSpriteData, fetchSpriteListHtml, hasReleasedSpriteArtwork, mergeSpriteArchiveRefresh, mergeSpriteCatalog, mergeSpriteHistories, sanitizeSpriteHistory, SpriteDataFile, SpriteFamily, SpriteHistoryFile, SpriteRarity, SpriteVariant, SpriteVariantName, stableSpriteDataJson, updateSpriteHistory, validateSpriteData } from "./spriteDataSource";
+import { FortniteSeasonContext, parseFortniteGgSeasonFilter } from "./fortniteSeason";
 import { fetchFortniteGgBrowserHtml } from "./fortniteGgBrowser";
 import { getFortniteSeasonEmoji, getFortniteSeasonEmojiAssetUrl } from "../fortniteSeasonEmoji";
 import { archiveSpriteSnapshot } from "./spriteArchive";
@@ -213,6 +213,7 @@ type RenderTelemetryContext = {
     chromiumMemoryBytes: number | null;
 };
 
+const ARCHIVE_BACKFILL_VERSION = 1;
 const PRODUCTION_RENDER_CACHE_ENABLED = process.platform === "linux" && process.env.NODE_ENV === "production";
 const SPRITE_CACHE_ROOT_DIR = path.join(process.cwd(), ".cache", "fortnite-sprites", SPRITE_STORAGE_NAMESPACE);
 const DATA_PATH = path.join(process.cwd(), "src", "Fortnite", "FortniteSprites", "spriteData.json");
@@ -351,6 +352,7 @@ export class FortniteSprites {
     private lastSuccessfulSyncAt: string | null = null;
     private lastSyncError: string | null = null;
     private spriteSyncPromise: Promise<SpriteSyncResult> | null = null;
+    private archiveBackfillPromise: Promise<void> | null = null;
     private lastArchivedSeason: string | null = null;
     private lastArchiveAt: string | null = null;
     private lastArchiveMissingAssets = 0;
@@ -1253,7 +1255,13 @@ export class FortniteSprites {
                     }
                 }
                 const existing = snapshots.get(seasonId);
-                if (!existing || snapshot.totalSprites > existing.totalSprites) snapshots.set(seasonId, snapshot);
+                if (
+                    !existing
+                    || snapshot.totalSprites > existing.totalSprites
+                    || (snapshot.totalSprites === existing.totalSprites && String(snapshot.fetchedAt || "") > String(existing.fetchedAt || ""))
+                ) {
+                    snapshots.set(seasonId, snapshot);
+                }
                 }
             } catch (error) {
                 console.warn(`[FortniteSprites] Could not load archived sprite catalogs from ${archiveRoot}.`, error);
@@ -1586,6 +1594,7 @@ export class FortniteSprites {
 
             this.lastSuccessfulSyncAt = new Date().toISOString();
             this.lastSyncError = null;
+            void this.backfillIncompleteArchives(latest?.seasonContext?.id);
             const result = {
                 changed,
                 syncedAt: this.lastSuccessfulSyncAt,
@@ -1626,6 +1635,167 @@ export class FortniteSprites {
         }
     }
 
+
+    private backfillIncompleteArchives(currentSeasonId?: string): Promise<void> {
+        if (!AUTO_SPRITE_ARCHIVE_ENABLED || process.env.FORTNITE_SPRITE_BACKFILL_ARCHIVES === "false") {
+            return Promise.resolve();
+        }
+        if (this.archiveBackfillPromise) return this.archiveBackfillPromise;
+        const job = this.runArchiveBackfill(currentSeasonId).finally(() => {
+            this.archiveBackfillPromise = null;
+        });
+        this.archiveBackfillPromise = job;
+        return job;
+    }
+
+    private async runArchiveBackfill(explicitCurrentSeasonId?: string) {
+        const currentSeasonId = explicitCurrentSeasonId || this._data?.seasonContext?.id;
+        const candidates = new Map<string, {
+            seasonId: string;
+            archiveDir: string;
+            manifest: Record<string, any>;
+            snapshot: SpriteDataFile;
+        }>();
+
+        for (const archiveRoot of SPRITE_ARCHIVE_ROOTS) {
+            if (!fs.existsSync(archiveRoot)) continue;
+            for (const entry of fs.readdirSync(archiveRoot, { withFileTypes: true })) {
+                if (!entry.isDirectory()) continue;
+                const archiveDir = path.join(archiveRoot, entry.name);
+                const manifestPath = path.join(archiveDir, "manifest.json");
+                if (!fs.existsSync(manifestPath)) continue;
+                try {
+                    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, any>;
+                    const seasonId = String(manifest?.season?.id || "");
+                    if (!seasonId || seasonId === currentSeasonId) continue;
+                    const dataFiles = Array.from(new Set([
+                        String(manifest?.source?.dataFile || ""),
+                        "spriteData.json",
+                        "spriteData.local.json",
+                        "spriteData.bot.json",
+                        "spriteData.live.json"
+                    ].filter(Boolean)));
+                    let best: SpriteDataFile | null = null;
+                    for (const dataFile of dataFiles) {
+                        const dataPath = path.resolve(archiveDir, dataFile);
+                        if (!dataPath.startsWith(`${path.resolve(archiveDir)}${path.sep}`) || !fs.existsSync(dataPath)) continue;
+                        try {
+                            const parsed = JSON.parse(fs.readFileSync(dataPath, "utf8")) as SpriteDataFile;
+                            validateSpriteData(parsed);
+                            if (!best || parsed.totalSprites > best.totalSprites || (parsed.totalSprites === best.totalSprites && String(parsed.fetchedAt || "") > String(best.fetchedAt || ""))) {
+                                best = parsed;
+                            }
+                        } catch {
+                            // Ignore incomplete candidates.
+                        }
+                    }
+                    if (!best) continue;
+                    const existing = candidates.get(seasonId);
+                    if (
+                        !existing
+                        || best.totalSprites > existing.snapshot.totalSprites
+                        || (best.totalSprites === existing.snapshot.totalSprites && String(best.fetchedAt || "") > String(existing.snapshot.fetchedAt || ""))
+                    ) {
+                        candidates.set(seasonId, { seasonId, archiveDir, manifest, snapshot: best });
+                    }
+                } catch {
+                    // Ignore unreadable archive metadata.
+                }
+            }
+        }
+
+        const pending = [...candidates.values()].filter(({ manifest, snapshot }) => {
+            if (manifest.backfillVersion === ARCHIVE_BACKFILL_VERSION) return false;
+            const variants = snapshot.families.flatMap(family => family.variants);
+            const missingMastered = variants.some(v => v.masteredSummonCost === undefined);
+            const allRareCorrupted = variants.length > 5 && variants.every(v => v.rarity === "rare");
+            const noSpawnRates = variants.every(v => !v.spawnRates || Object.keys(v.spawnRates).length === 0);
+            return missingMastered || allRareCorrupted || noSpawnRates;
+        });
+
+        if (pending.length === 0) return;
+
+        const browserFallback = this.fetchFortniteGgHtmlWithBrowser.bind(this);
+        let listHtml: string;
+        try {
+            listHtml = await fetchSpriteListHtml(browserFallback);
+        } catch (error: any) {
+            console.warn("[FortniteSprites] Archive backfill could not load sprite list:", error?.message || String(error));
+            return;
+        }
+
+        for (const item of pending) {
+            const seasonMatch = item.seasonId.match(/^chapter-(\d+)-season-(.+)$/i);
+            const chapter = Number(item.manifest?.season?.chapter || seasonMatch?.[1] || 0);
+            const season = String(item.manifest?.season?.season || seasonMatch?.[2] || "");
+            if (!chapter || !season) continue;
+
+            let seasonKey: string | undefined;
+            try {
+                seasonKey = parseFortniteGgSeasonFilter(listHtml, { chapter, season }).seasonKey;
+            } catch {
+                seasonKey = String(item.manifest?.season?.seasonKey || item.snapshot.seasonContext?.seasonKey || "")
+                    || item.snapshot.families.flatMap(f => f.variants).find(v => v.sourceSeasonKey)?.sourceSeasonKey;
+            }
+            if (!seasonKey) {
+                console.warn(`[FortniteSprites] Archive backfill skipped ${item.seasonId}: no Fortnite.GG season key found.`);
+                continue;
+            }
+
+            try {
+                const fetched = await fetchHistoricalSeasonVariants(listHtml, seasonKey, 150, browserFallback);
+                if (fetched.discovered === 0 || fetched.partial > 0) {
+                    console.warn(`[FortniteSprites] Archive backfill deferred for ${item.seasonId}: discovered=${fetched.discovered}, complete=${fetched.complete}, partial=${fetched.partial}.`);
+                    continue;
+                }
+
+                const merged = mergeSpriteArchiveRefresh(item.snapshot, fetched.families);
+                const targetDir = item.archiveDir.startsWith(`${path.resolve(SPRITE_ARCHIVE_ROOT)}${path.sep}`)
+                    ? item.archiveDir
+                    : path.join(SPRITE_ARCHIVE_ROOT, item.seasonId);
+                fs.mkdirSync(targetDir, { recursive: true });
+
+                const dataPath = path.join(targetDir, "spriteData.json");
+                const tempDataPath = `${dataPath}.tmp-${process.pid}-${Date.now()}`;
+                fs.writeFileSync(tempDataPath, stableSpriteDataJson(merged.data), "utf8");
+                fs.renameSync(tempDataPath, dataPath);
+
+                const nextManifest: Record<string, any> = {
+                    ...item.manifest,
+                    season: {
+                        ...(item.manifest?.season || {}),
+                        id: item.seasonId,
+                        chapter,
+                        season,
+                        seasonKey,
+                        displayName: item.manifest?.season?.displayName || `Chapter ${chapter} Season ${season.toUpperCase()}`
+                    },
+                    source: {
+                        ...(item.manifest?.source || {}),
+                        dataFile: "spriteData.json"
+                    },
+                    backfillVersion: ARCHIVE_BACKFILL_VERSION,
+                    backfilledAt: new Date().toISOString()
+                };
+                if (targetDir !== item.archiveDir) {
+                    delete nextManifest.localDataFile;
+                }
+                const manifestPath = path.join(targetDir, "manifest.json");
+                const tempManifestPath = `${manifestPath}.tmp-${process.pid}-${Date.now()}`;
+                fs.writeFileSync(tempManifestPath, JSON.stringify(nextManifest, null, 2) + "\n", "utf8");
+                fs.renameSync(tempManifestPath, manifestPath);
+
+                const refreshedVariants = merged.data.families.flatMap(f => f.variants);
+                const withMastered = refreshedVariants.filter(v => (v.masteredSummonCost ?? 0) > 0).length;
+                const withRates = refreshedVariants.filter(v => v.spawnRates && Object.keys(v.spawnRates).length > 0).length;
+                const rateKeys = Array.from(new Set(refreshedVariants.flatMap(v => Object.keys(v.spawnRates || {}))));
+                console.log(`[FortniteSprites] Backfilled archive ${item.seasonId}: ${merged.updatedCount}/${refreshedVariants.length} variants updated (${withMastered} masteredCost, ${withRates} spawnRates, rateKeys=[${rateKeys.join(",")}]).`);
+                this.loadData();
+            } catch (error: any) {
+                console.warn(`[FortniteSprites] Archive backfill failed for ${item.seasonId}:`, error?.message || String(error));
+            }
+        }
+    }
 
     private parseSpriteDataForTelemetry(json: string): SpriteDataFile | null {
         if (!json) return null;
