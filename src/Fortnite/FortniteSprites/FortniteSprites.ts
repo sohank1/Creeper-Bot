@@ -519,6 +519,9 @@ export class FortniteSprites {
             await this.startupSyncPromise.catch(() => ({ changed: false, syncedAt: new Date().toISOString() }));
             this.startupSyncPromise = null;
         }
+        if (this.archiveBackfillPromise) {
+            await this.archiveBackfillPromise.catch(() => undefined);
+        }
         if (this.renderGenerationRevision !== runId || !this._data) return;
 
         const tasks = this.buildRenderGenerationTasks();
@@ -555,6 +558,7 @@ export class FortniteSprites {
             }
 
             const cachedRender = await this.getRenderCacheSummary(tasks, progress.dataFingerprint);
+            await this.pruneRenderDiskCache(progress.dataFingerprint);
             progress.cachedAtStart = cachedRender.cachedTaskIds.size;
             progress.completed = cachedRender.cachedTaskIds.size;
             progress.renderedBytes = cachedRender.bytes;
@@ -814,7 +818,10 @@ export class FortniteSprites {
         telemetryOrigin: SpriteTelemetryOrigin,
         error?: unknown
     ) {
-        if (outcome === "memory-hit") this.telemetryCounters.assetMemoryHits++;
+        if (outcome === "memory-hit") {
+            this.telemetryCounters.assetMemoryHits++;
+            return;
+        }
         if (outcome === "disk-hit") this.telemetryCounters.assetDiskHits++;
         if (outcome === "network") this.telemetryCounters.assetNetworkLoads++;
         if (outcome === "local") this.telemetryCounters.assetLocalLoads++;
@@ -1594,7 +1601,7 @@ export class FortniteSprites {
 
             this.lastSuccessfulSyncAt = new Date().toISOString();
             this.lastSyncError = null;
-            void this.backfillIncompleteArchives(latest?.seasonContext?.id);
+            this.backfillIncompleteArchives(latest?.seasonContext?.id);
             const result = {
                 changed,
                 syncedAt: this.lastSuccessfulSyncAt,
@@ -1711,7 +1718,7 @@ export class FortniteSprites {
             const allRareCorrupted = variants.length > 5 && variants.every(v => v.rarity === "rare");
             const noSpawnRates = variants.every(v => !v.spawnRates || Object.keys(v.spawnRates).length === 0);
             return missingMastered || allRareCorrupted || noSpawnRates;
-        });
+        }).sort((a, b) => a.snapshot.totalSprites - b.snapshot.totalSprites);
 
         if (pending.length === 0) return;
 
@@ -4513,10 +4520,6 @@ export class FortniteSprites {
         let pageHealthy = true;
         let recyclePage = false;
         try {
-            await this.withRenderTimeout("setting page headers", () => page.setExtraHTTPHeaders({
-                "Referer": "https://fortnite.gg/",
-                "Accept-Language": "en-US,en;q=0.9"
-            }));
             await this.withRenderTimeout("setting page viewport", () => page.setViewport({ width, height, deviceScaleFactor }));
             // Fully reset the document between renders while keeping the same
             // page/browser alive for the current pre-render job.

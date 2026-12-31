@@ -30,8 +30,9 @@ export class ShopSectionsTracker {
     }
 
     private async interval(): Promise<void> {
+        const previousPollError = this.lastPollError;
         try {
-            const { data } = (await axios.get<EpicModesResponseObject>("https://api.nitestats.com/v1/epic/modes-smart"));
+            const { data } = (await axios.get<EpicModesResponseObject>("https://api.nitestats.com/v1/epic/modes-smart", { timeout: 8000 }));
             const states = data.channels["client-events"].states;
             const shopSections = states[states.length - 1].state.sectionStoreEnds;
             this.lastPollAt = new Date().toISOString();
@@ -46,8 +47,14 @@ export class ShopSectionsTracker {
                 this.updatesSent++;
             }
         } catch (error: any) {
-            this.lastPollError = error?.message || String(error);
-            throw error;
+            const status = error?.response?.status;
+            const message = status
+                ? `HTTP ${status}: ${error?.message || "request failed"}`
+                : (error?.message || String(error));
+            this.lastPollError = message;
+            if (previousPollError !== message) {
+                console.warn(`[ShopSections] Poll failed: ${message}`);
+            }
         }
     }
 
