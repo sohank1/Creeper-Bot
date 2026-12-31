@@ -240,6 +240,9 @@ const TOKENS_PATH = path.join(process.cwd(), "src", "Fortnite", "FortniteSprites
 const DUST_ICON_PATH = path.join(process.cwd(), "assets", "sprite-dust.png");
 const SPAWN_RATE_ICON_PATHS: Record<string, string> = {
     spriteChest: path.join(process.cwd(), "assets", "sprite-chest-resized.png"),
+    goldSpriteChest: path.join(process.cwd(), "assets", "gold-sprite-chest-resized.png"),
+    fortuneSpriteChest: path.join(process.cwd(), "assets", "fortune-sprite-chest-resized.png"),
+    cursedSpriteChest: path.join(process.cwd(), "assets", "cursed-sprite-chest-resized.png"),
     rareChest: path.join(process.cwd(), "assets", "rare-chest-resized.png"),
     chest: path.join(process.cwd(), "assets", "chest-resized.png"),
     supplyDrop: path.join(process.cwd(), "assets", "drop-resized.png")
@@ -1660,9 +1663,11 @@ export class FortniteSprites {
             "starter",
             "variant",
             "summonCost",
+            "masteredSummonCost",
             "imageUrl",
             "effectText",
             "specialEffectText",
+            "extraFacts",
             "detailStatus",
             "sourceSeasonKey",
             "isUnreleased",
@@ -1687,6 +1692,10 @@ export class FortniteSprites {
             if (fields.includes("summonCost")) {
                 example.previousSummonCost = previous?.summonCost ?? null;
                 example.currentSummonCost = variant.summonCost;
+            }
+            if (fields.includes("masteredSummonCost")) {
+                example.previousMasteredSummonCost = previous?.masteredSummonCost ?? null;
+                example.currentMasteredSummonCost = variant.masteredSummonCost ?? null;
             }
             examples.push(example);
         };
@@ -1732,12 +1741,23 @@ export class FortniteSprites {
     private formatPercentLabel(percent: number) {
         if (!Number.isFinite(percent)) return "Unknown";
         if (percent === 0) return "0%";
-        const fixed = percent >= 10 || Number.isInteger(percent) ? percent.toString() : percent.toFixed(percent < 1 ? 2 : 1);
-        return `${fixed.replace(/\.0+$/, "").replace(/(\.\d*?)0+$/, "$1")}%`;
+        const abs = Math.abs(percent);
+        let formatted: string;
+        if (Number.isInteger(percent) || abs >= 10) {
+            formatted = percent.toString();
+        } else if (abs >= 1) {
+            formatted = percent.toFixed(3);
+        } else if (abs >= 0.01) {
+            formatted = percent.toFixed(4);
+        } else {
+            const decimals = Math.min(10, Math.max(4, Math.ceil(-Math.log10(abs)) + 2));
+            formatted = percent.toFixed(decimals);
+        }
+        return `${formatted.replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "")}%`;
     }
 
     private spawnRatePriority(key: string) {
-        if (key === "spriteChest") return 0;
+        if (key === "spriteChest" || /spritechest$/i.test(key)) return 0;
         if (key === "rareChest") return 1;
         if (key === "chest") return 2;
         if (key === "supplyDrop") return 3;
@@ -1748,15 +1768,28 @@ export class FortniteSprites {
     private normalizeSpawnRateKey(key: string | undefined) {
         const rawKey = String(key || "").trim();
         if (!rawKey) return "global";
-        const normalized = rawKey
+        const stripped = rawKey
+            .replace(/[:\s]+$/g, "")
+            .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+            .toLowerCase()
+            .replace(/\s+(?:spawn\s+rate|spawn\s+chance|chance|rate)$/g, "")
+            .trim();
+        const withoutDropSuffix = /\bsupply\s+drop$/i.test(stripped)
+            ? stripped
+            : stripped.replace(/\s+drop$/i, "").trim();
+        const normalized = withoutDropSuffix
             .replace(/[_\s]+/g, "-")
             .replace(/[^\w-]+/g, "")
-            .toLowerCase();
-        if (normalized === "sprite-chest" || normalized === "spritechest") return "spriteChest";
-        if (normalized === "rare-chest" || normalized === "rarechest") return "rareChest";
-        if (normalized === "supply-drop" || normalized === "supplydrop") return "supplyDrop";
-        if (normalized === "global" || normalized === "overall" || normalized === "default") return "global";
-        return normalized.replace(/-([a-z])/g, (_, char: string) => char.toUpperCase());
+            .replace(/-+/g, "-")
+            .replace(/^-|-$/g, "");
+        if (!normalized || normalized === "global" || normalized === "overall" || normalized === "default") return "global";
+        if (normalized === "sprite-chest" || normalized === "sprite-chests" || normalized === "spritechest" || normalized === "spritechests") return "spriteChest";
+        if (normalized === "rare-chest" || normalized === "rare-chests" || normalized === "rarechest" || normalized === "rarechests") return "rareChest";
+        if (["chest", "chests", "normal-chest", "regular-chest", "standard-chest", "treasure-chest"].includes(normalized)) return "chest";
+        if (normalized === "supply-drop" || normalized === "supply-drops" || normalized === "supplydrop" || normalized === "supplydrops") return "supplyDrop";
+        return normalized
+            .replace(/s$/i, (match, _offset, full) => /chests$|drops$/i.test(full) ? "" : match)
+            .replace(/-([a-z])/g, (_, char: string) => char.toUpperCase());
     }
 
     private spawnRateLabelForKey(key: string) {
@@ -1795,13 +1828,16 @@ export class FortniteSprites {
 
         if (percent == null) return null;
 
+        const rawLabelDisplay = typeof objectValue?.label === "string" && this.isPercentLikeLabel(objectValue.label)
+            ? objectValue.label
+            : "";
         const display = this.normalizeWhitespace(
             typeof rawValue === "string"
                 ? rawValue
                 : objectValue?.display as string
                 || objectValue?.formatted as string
                 || objectValue?.chanceLabel as string
-                || objectValue?.label as string
+                || rawLabelDisplay
         ) || this.formatPercentLabel(percent);
 
         const objectLabel = this.normalizeWhitespace(objectValue?.label as string);
@@ -1873,7 +1909,13 @@ export class FortniteSprites {
 
     private getPrimarySpawnRate(variant: SpriteVariant) {
         const entries = this.getSpawnRateEntries(variant);
-        return entries.find(entry => entry.key === "spriteChest")
+        const nonZero = entries.filter(entry => entry.percent > 0);
+        return nonZero.find(entry => entry.key === "spriteChest")
+            || nonZero.find(entry => /spritechest$/i.test(entry.key))
+            || nonZero.find(entry => entry.key === "global")
+            || nonZero[0]
+            || entries.find(entry => entry.key === "spriteChest")
+            || entries.find(entry => /spritechest$/i.test(entry.key))
             || entries.find(entry => entry.key === "global")
             || entries[0]
             || null;
@@ -2384,6 +2426,7 @@ export class FortniteSprites {
                         this.formatChance(variant),
                         spawnRates,
                         variant.summonCost.toString(),
+                        variant.masteredSummonCost?.toString() || "",
                         family.location,
                         family.effectSummary,
                         family.levelScaling,
@@ -2997,7 +3040,7 @@ export class FortniteSprites {
                         .setPlaceholder("🧪 Choose a variant")
                         .addOptions(family.variants.slice(0, 25).map(variant => ({
                             label: `${this.variantEmoji(variant.variant)} ${this.variantLabel(variant.variant)}`,
-                            description: this.truncate(`${this.rarityEmoji(variant.rarity)} ${this.titleCase(variant.rarity)} | ${this.formatChance(variant)} | ${variant.summonCost.toLocaleString("en-US")} cost`, 90),
+                            description: this.truncate(`${this.rarityEmoji(variant.rarity)} ${this.titleCase(variant.rarity)} | ${this.formatChance(variant)} | ${this.formatSummonCostBrief(variant)}`, 90),
                             value: variant.id.toString(),
                             default: variant.id === selectedVariantId
                         })))
@@ -3284,6 +3327,10 @@ export class FortniteSprites {
             this.getLowestSpawnRate,
             this.getSpawnRateEntries,
             this.createSpawnRateEntry,
+            this.formatPercentLabel,
+            this.spawnRatePriority,
+            this.normalizeSpawnRateKey,
+            this.spawnRateLabelForKey,
             this.renderOverviewImage,
             this.renderVariantImage,
             this.renderFamilyImage,
@@ -3313,6 +3360,7 @@ export class FortniteSprites {
             this.escapeHtml,
             this.alphaColor,
             this.formatChance,
+            this.formatSummonCostBrief,
             this.variantLabel,
             this.titleCase,
             this.truncate,
@@ -5188,7 +5236,6 @@ export class FortniteSprites {
         return this.getOrRenderImage(cacheKey, async (telemetry) => {
             const width = 1000;
             const seasonCount = this.getVariantSeasonDetails(variant).availableSeasonIds.length;
-            const height = 760 + Math.max(0, Math.ceil((seasonCount - 3) / 3)) * 20;
             const resolvedAssets = await this.prewarmSpriteImages([variant.imageUrl], telemetryOrigin);
             const rarityColor = RARITY_CSS_COLORS[variant.rarity];
             const effect = variant.effectText || family.effectSummary || "No effect description available.";
@@ -5197,6 +5244,14 @@ export class FortniteSprites {
             const location = family.location || "Unknown location";
             const bannerChance = this.formatChance(variant);
             const seasonDetails = this.getVariantSeasonDetails(variant);
+            const spawnRateCount = this.getSpawnRateEntries(variant).length;
+            const hasMasteredCost = typeof variant.masteredSummonCost === "number" && variant.masteredSummonCost > 0;
+            const height = 740
+                + Math.max(0, Math.ceil((seasonCount - 3) / 3)) * 20
+                + Math.max(0, spawnRateCount - 1) * 34
+                + (perk ? 52 : 0)
+                + (levelScaling ? 28 : 0)
+                + (hasMasteredCost ? 24 : 0);
 
             const html = this.buildRenderDocument(`
             <div class="sprite-render-root">
@@ -5218,16 +5273,22 @@ export class FortniteSprites {
                                 <div class="variant-art-stage">
                             ${this.renderSpriteThumb(variant.imageUrl, "variant-art", "No asset", resolvedAssets)}
                                 </div>
-                                <div class="variant-stat-strip">
+                                <div class="variant-stat-strip${hasMasteredCost ? " variant-stat-strip--mastered" : ""}">
                                     <div class="unique-banner">
                                         ${this.renderRarityPill(variant.rarity)}
                                         <strong>${this.escapeHtml(bannerChance)}</strong>
                                     </div>
                                     <div class="stat-tile stat-tile--cost">
-            
+                                        <span>Summon</span>
                                         ${this.renderDustAmount(variant.summonCost)}
                                     </div>
-                                    <div class="stat-tile">
+                                    ${hasMasteredCost ? `
+                                        <div class="stat-tile stat-tile--cost stat-tile--mastered">
+                                            <span>Mastered</span>
+                                            ${this.renderDustAmount(variant.masteredSummonCost!)}
+                                        </div>
+                                    ` : ""}
+                                    <div class="stat-tile stat-tile--variant">
                                         <span>Variant</span>
                                         <strong>${this.escapeHtml(this.variantLabel(variant.variant))}</strong>
                                     </div>
@@ -5312,9 +5373,10 @@ export class FortniteSprites {
                 grid-template-rows: 1fr auto;
                 gap: 8px;
             }
-            .variant-art-stage { min-height: 0; }
+            .variant-art-stage { min-height: 0; display: grid; }
             .variant-art {
-                height: 368px;
+                height: 100%;
+                min-height: 368px;
                 background:
                     linear-gradient(160deg, color-mix(in srgb, ${rarityColor} 18%, transparent), transparent 42%),
                     var(--color-panel);
@@ -5326,10 +5388,10 @@ export class FortniteSprites {
             .spawn-rate-stack {
                 min-width: 0;
                 width: 100%;
-                max-width: 220px;
+                max-width: 340px;
                 justify-self: start;
                 align-self: flex-start;
-                margin-top: 12px;
+                margin-top: auto;
                 padding: 8px 10px;
                 border: 1px solid color-mix(in srgb, ${rarityColor} 22%, var(--color-rule));
                 border-radius: var(--radius-md);
@@ -5345,9 +5407,9 @@ export class FortniteSprites {
                 grid-template-columns: minmax(0, 1fr) auto;
                 align-items: center;
                 justify-content: space-between;
-                gap: 8px;
-                min-height: 30px;
-                padding: 4px 6px 4px 6px;
+                gap: 10px;
+                min-height: 32px;
+                padding: 4px 8px;
                 border-radius: var(--radius-sm);
                 background: color-mix(in oklch, var(--color-panel) 72%, transparent);
                 color: var(--color-ink-2);
@@ -5360,29 +5422,28 @@ export class FortniteSprites {
             .spawn-rate-copy-main {
                 display: inline-flex;
                 align-items: center;
-                gap: 14px;
+                gap: 10px;
                 min-width: 0;
             }
             .spawn-rate-copy em {
                 color: var(--color-ink);
-                font: 700 0.7rem/1.05 var(--font-body);
+                font: 700 0.72rem/1.05 var(--font-body);
                 font-style: normal;
+                white-space: nowrap;
             }
             .spawn-rate-copy img {
-                width: 20px;
-                height: 20px;
+                width: 30px;
+                height: 30px;
+                margin: -4px 0;
                 object-fit: contain;
                 flex: 0 0 auto;
                 display: block;
-                margin-left: 1px;
-                transform: scale(2.15);
-                transform-origin: center;
             }
             .spawn-rate-row strong {
                 color: var(--color-ink);
-                min-width: 56px;
+                min-width: 58px;
                 text-align: right;
-                font: 700 0.7rem/1 var(--font-mono);
+                font: 700 0.72rem/1 var(--font-mono);
                 white-space: nowrap;
             }
             .variant-stat-strip {
@@ -5394,6 +5455,22 @@ export class FortniteSprites {
                 border: 1px solid var(--color-rule);
                 border-radius: var(--radius-md);
                 background: var(--color-panel);
+            }
+            .variant-stat-strip--mastered {
+                grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+            }
+            .variant-stat-strip--mastered .unique-banner {
+                grid-column: 1 / 2;
+            }
+            .variant-stat-strip--mastered .stat-tile--variant {
+                grid-column: 2 / 3;
+                grid-row: 1 / 2;
+            }
+            .variant-stat-strip--mastered .stat-tile--cost {
+                grid-row: 2 / 3;
+            }
+            .stat-tile--mastered {
+                border-color: color-mix(in srgb, ${rarityColor} 32%, var(--color-rule));
             }
             .unique-banner {
                 min-width: 0;
@@ -5620,7 +5697,12 @@ export class FortniteSprites {
                                                     <p>${this.escapeHtml(this.formatChance(variant))} chance</p>
                                                 </div>
                                                 ${this.renderRarityPill(variant.rarity)}
-                                                <div class="variant-cost">${this.renderDustAmount(variant.summonCost)}</div>
+                                                <div class="variant-cost">
+                                                    ${this.renderDustAmount(variant.summonCost)}
+                                                    ${typeof variant.masteredSummonCost === "number" && variant.masteredSummonCost > 0 ? `
+                                                        <span class="variant-mastered-cost">M ${variant.masteredSummonCost.toLocaleString("en-US")}</span>
+                                                    ` : ""}
+                                                </div>
                                             </li>
                                         `;
             }).join("")}
@@ -5682,7 +5764,7 @@ export class FortniteSprites {
             .variant-list { display: grid; gap: 10px; }
             .variant-row {
                 display: grid;
-                grid-template-columns: 92px minmax(0, 1fr) auto 86px;
+                grid-template-columns: 92px minmax(0, 1fr) auto 116px;
                 gap: 14px;
                 align-items: center;
                 padding: 10px;
@@ -5750,9 +5832,15 @@ export class FortniteSprites {
             }
             .variant-cost {
                 display: grid;
-                justify-content: end;
-                width: 86px;
+                justify-items: end;
+                gap: 4px;
+                width: 116px;
                 color: var(--color-ink);
+            }
+            .variant-mastered-cost {
+                color: var(--color-muted);
+                font: 700 0.66rem/1 var(--font-mono);
+                white-space: nowrap;
             }
         `);
             return this.renderHtmlToBuffer(html, width, height, 2, telemetry);
@@ -5947,6 +6035,7 @@ export class FortniteSprites {
             this.formatChance(variant),
             this.getSpawnRateEntries(variant).map(rate => `${rate.label} ${rate.display}`),
             variant.summonCost.toString(),
+            variant.masteredSummonCost?.toString() || "",
             variant.effectText,
             variant.specialEffectText
         );
@@ -6077,13 +6166,23 @@ export class FortniteSprites {
         return variant ? emojis[variant] || "🧩" : "🎭";
     }
 
+    private formatSummonCostBrief(variant: SpriteVariant) {
+        const base = variant.summonCost > 0 ? `${variant.summonCost.toLocaleString("en-US")} cost` : "Unknown cost";
+        if (typeof variant.masteredSummonCost === "number" && variant.masteredSummonCost > 0) {
+            return `${base} (${variant.masteredSummonCost.toLocaleString("en-US")} mastered)`;
+        }
+        return base;
+    }
+
     private formatVariantBrief(variant?: SpriteVariant) {
         if (!variant) return "Sprite";
-        return `${this.rarityEmoji(variant.rarity)} ${this.titleCase(variant.rarity)}, ${this.formatChance(variant)}, ${variant.summonCost.toLocaleString("en-US")} cost`;
+        return `${this.rarityEmoji(variant.rarity)} ${this.titleCase(variant.rarity)}, ${this.formatChance(variant)}, ${this.formatSummonCostBrief(variant)}`;
     }
 
     private formatChance(variant: SpriteVariant) {
         const primaryRate = this.getPrimarySpawnRate(variant);
+        if (primaryRate && primaryRate.percent > 0) return primaryRate.display;
+        if (variant.chancePercent > 0) return variant.chanceLabel || this.formatPercentLabel(variant.chancePercent);
         if (primaryRate) return primaryRate.display;
         if (variant.chancePercent === 0) return "Unavailable";
         return variant.chanceLabel || "Unknown";

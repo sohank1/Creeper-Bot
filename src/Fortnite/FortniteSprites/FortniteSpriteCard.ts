@@ -163,9 +163,14 @@ export class FortniteSpriteCard {
         ctx.font = "900 54px sans-serif";
         const titleLines = this.drawWrappedText(ctx, variant.name, 70, 145, 585, 60, 2);
         const statsY = titleLines > 1 ? 265 : 220;
-        this.drawStat(ctx, "SUMMON COST", variant.summonCost > 0 ? variant.summonCost.toLocaleString() : "Unknown", 70, statsY, colors.primary);
-        this.drawStat(ctx, "SPAWN CHANCE", variant.chanceLabel || "Unknown", 285, statsY, colors.primary);
-        this.drawStat(ctx, "SPRITE ID", `#${variant.id}`, 505, statsY, colors.primary);
+        const summonLabel = variant.summonCost > 0
+            ? (typeof variant.masteredSummonCost === "number" && variant.masteredSummonCost > 0
+                ? `${variant.summonCost.toLocaleString()} (${variant.masteredSummonCost.toLocaleString()} M)`
+                : variant.summonCost.toLocaleString())
+            : "Unknown";
+        this.drawStat(ctx, "SUMMON COST", summonLabel, 70, statsY, colors.primary);
+        this.drawStat(ctx, "SPAWN CHANCE", variant.chanceLabel || "Unknown", 300, statsY, colors.primary);
+        this.drawStat(ctx, "SPRITE ID", `#${variant.id}`, 525, statsY, colors.primary);
 
         ctx.fillStyle = "#aebbd0";
         ctx.font = "700 16px sans-serif";

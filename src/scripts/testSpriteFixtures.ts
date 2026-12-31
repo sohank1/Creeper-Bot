@@ -646,11 +646,164 @@ async function testTrackedMessageRefreshPayload() {
     assert.ok(typeof emptyResponse.content === "string" && emptyResponse.content.length > 0);
 }
 
+async function testSpawnRatesMasteredCostAndExtraFacts() {
+    const listHtml = `<div id="sprites-season-filters">
+        <div class="filter active" data-sprite-season="44">∞ S1</div>
+    </div>
+    <div class="sprite-card" data-sprite="71" data-season="44" data-rarity="rare">
+        <a class="sprite-art" href="/sprites/71-specks"><img src="/img/specks.webp"></a>
+        <a class="sprite-name" href="/sprites/71-specks">Specks</a>
+        <div class="sprite-meta"><span>8.75%</span></div>
+    </div>
+    <div class="sprite-card" data-sprite="79" data-season="44" data-rarity="mythic">
+        <a class="sprite-art" href="/sprites/79-fin"><img src="/img/fin.webp"></a>
+        <a class="sprite-name" href="/sprites/79-fin">Fin</a>
+    </div>
+    <div class="sprite-card" data-sprite="80" data-season="44" data-rarity="special">
+        <a class="sprite-art" href="/sprites/80-fortune-chester"><img src="/img/fortune-chester.webp"></a>
+        <a class="sprite-name" href="/sprites/80-fortune-chester">Fortune Chester</a>
+    </div>
+    <div class="sprite-card" data-sprite="81" data-season="44" data-rarity="rare">
+        <a class="sprite-art" href="/sprites/81-meta-only"><img src="/img/meta-only.webp"></a>
+        <a class="sprite-name" href="/sprites/81-meta-only">Meta Only</a>
+    </div>`;
+
+    const originalGet = axios.get;
+    try {
+        axios.get = (async (url: string) => {
+            if (url === "https://fortnite.gg/sprites") return { data: listHtml };
+            if (url.includes("/71-specks")) {
+                return {
+                    data: `<div class="sprite-detail-panel">
+                        <div class="sprite-desc">Shares Sprite XP with your inventory.</div>
+                        <div class="sprite-fact"><span>Variant:</span><b>Base</b></div>
+                        <div class="sprite-fact"><span>Summon Cost:</span><b>1,250</b></div>
+                        <div class="sprite-fact"><span>Mastered Summon Cost:</span><b>625</b></div>
+                        <div class="sprite-fact"><span>Sprite Chest Drop Chance</span><strong>8.75%</strong></div>
+                        <div class="sprite-fact"><span>Rare Chest</span><strong>0.69%</strong></div>
+                        <div class="sprite-fact"><span>Chest</span><strong>0.27%</strong></div>
+                        <div class="sprite-fact"><span>Supply Drop</span><strong>0.69%</strong></div>
+                        <div class="sprite-fact"><span>Unlock Method</span><b>Extract at Level 5</b></div>
+                    </div>`
+                };
+            }
+            if (url.includes("/79-fin")) {
+                return {
+                    data: `<div class="sprite-detail-panel">
+                        <div class="sprite-desc">Equip two Infinite rarity items at max level.</div>
+                        <div class="sprite-fact"><span>Variant</span><b>Base</b></div>
+                        <div class="sprite-fact"><span>Summon Cost</span><b>2,000</b></div>
+                        <div class="sprite-fact"><span>Master Summon Cost</span><b>1,000</b></div>
+                        <table class="sprite-drop-rates">
+                            <tr><th>Sprite Chest</th><td>0.00001%</td></tr>
+                            <tr><th>Supply Drop</th><td>0.0000005%</td></tr>
+                        </table>
+                    </div>`
+                };
+            }
+            if (url.includes("/81-meta-only")) {
+                return {
+                    data: `<div class="sprite-detail-panel">
+                        <div class="sprite-meta"><span class="sprite-pill sprite-rarity-rare">rare</span><span class="sprite-pill">3.5%</span></div>
+                        <div class="sprite-desc">Fallback percentage from detail meta pill.</div>
+                        <div class="sprite-fact"><span>Variant</span><b>Base</b></div>
+                        <div class="sprite-fact"><span>Summon Cost</span><b>500</b></div>
+                    </div>`
+                };
+            }
+            return {
+                data: `<div class="sprite-detail-panel">
+                    <div class="sprite-desc">Extra loot from chests.</div>
+                    <div class="sprite-fact"><span>Variant</span><b>Fortune</b></div>
+                    <div class="sprite-fact"><span>Summon Cost</span><b>1,800</b></div>
+                    <div class="sprite-fact"><span>Mastered Summon Cost</span><b>900</b></div>
+                    <div class="sprite-fact"><span>Sprite Chest</span><b>0%</b></div>
+                    <div class="sprite-fact"><span>Fortune Sprite Chest</span><b>14.52%</b></div>
+                </div>
+                <div class="sprite-related"><a class="sprite-name">Chester</a></div>`
+            };
+        }) as typeof axios.get;
+
+        const data = await fetchSpriteData(0, seasonContext("1", "44"));
+        validateSpriteData(data);
+        const variants = data.families.flatMap(family => family.variants);
+        const specks = variants.find(v => v.id === 71)!;
+        assert.strictEqual(specks.chanceLabel, "8.75%");
+        assert.strictEqual(specks.chancePercent, 8.75);
+        assert.strictEqual(specks.summonCost, 1250);
+        assert.strictEqual(specks.masteredSummonCost, 625);
+        assert.strictEqual(specks.spawnRates?.spriteChest?.label, "8.75%");
+        assert.strictEqual(specks.spawnRates?.rareChest?.label, "0.69%");
+        assert.strictEqual(specks.spawnRates?.chest?.label, "0.27%");
+        assert.strictEqual(specks.spawnRates?.supplyDrop?.label, "0.69%");
+        assert.deepStrictEqual(specks.extraFacts, { "Unlock Method": "Extract at Level 5" });
+
+        const fin = variants.find(v => v.id === 79)!;
+        assert.strictEqual(fin.chanceLabel, "0.00001%");
+        assert.strictEqual(fin.chancePercent, 0.00001);
+        assert.strictEqual(fin.summonCost, 2000);
+        assert.strictEqual(fin.masteredSummonCost, 1000);
+        assert.strictEqual(fin.spawnRates?.supplyDrop?.label, "0.0000005%");
+        assert.strictEqual(fin.spawnRates?.supplyDrop?.percent, 0.0000005);
+
+        const fortuneChester = variants.find(v => v.id === 80)!;
+        assert.strictEqual(fortuneChester.chanceLabel, "14.52%");
+        assert.strictEqual(fortuneChester.chancePercent, 14.52);
+        assert.strictEqual(fortuneChester.masteredSummonCost, 900);
+        assert.strictEqual(fortuneChester.spawnRates?.fortuneSpriteChest?.label, "14.52%");
+
+        const metaOnly = variants.find(v => v.id === 81)!;
+        assert.strictEqual(metaOnly.chanceLabel, "3.5%");
+        assert.strictEqual(metaOnly.chancePercent, 3.5);
+
+        // Verify FortniteSprites formatting/normalization preserves camelCase labels and tiny percentages.
+        const { FortniteSprites } = require("../Fortnite/FortniteSprites/FortniteSprites");
+        const proto = FortniteSprites.prototype;
+        assert.strictEqual(proto.formatPercentLabel(0.00001), "0.00001%");
+        assert.strictEqual(proto.formatPercentLabel(0.0000005), "0.0000005%");
+        assert.strictEqual(proto.formatPercentLabel(4.872), "4.872%");
+        assert.strictEqual(proto.normalizeSpawnRateKey("fortuneSpriteChest"), "fortuneSpriteChest");
+        assert.strictEqual(proto.spawnRateLabelForKey(proto.normalizeSpawnRateKey("fortuneSpriteChest")), "Fortune Sprite Chest");
+        assert.strictEqual(proto.normalizeSpawnRateKey("Supply Drop Chance"), "supplyDrop");
+        assert.strictEqual(proto.normalizeSpawnRateKey("Supply Drop Drop Chance"), "supplyDrop");
+        assert.strictEqual(proto.normalizeSpawnRateKey("Sprite Chest Drop Chance"), "spriteChest");
+        assert.strictEqual(proto.normalizeSpawnRateKey("Gold Sprite Chests"), "goldSpriteChest");
+        assert.strictEqual(proto.formatSummonCostBrief(specks), "1,250 cost (625 mastered)");
+        const self: any = {
+            normalizeWhitespace: proto.normalizeWhitespace,
+            normalizePercentValue: proto.normalizePercentValue,
+            formatPercentLabel: proto.formatPercentLabel,
+            spawnRatePriority: proto.spawnRatePriority,
+            normalizeSpawnRateKey: proto.normalizeSpawnRateKey,
+            spawnRateLabelForKey: proto.spawnRateLabelForKey,
+            isPercentLikeLabel: proto.isPercentLikeLabel,
+            createSpawnRateEntry: proto.createSpawnRateEntry,
+            getSpawnRateEntries: proto.getSpawnRateEntries,
+            getPrimarySpawnRate: proto.getPrimarySpawnRate,
+            formatChance: proto.formatChance,
+            titleCase: proto.titleCase,
+            spawnRateIconDataUrls: {},
+            renderSpawnRateIcon: proto.renderSpawnRateIcon,
+            renderSpawnRateStack: proto.renderSpawnRateStack,
+            escapeHtml: proto.escapeHtml
+        };
+        assert.strictEqual(self.formatChance(fortuneChester), "14.52%");
+        assert.strictEqual(self.formatChance(fin), "0.00001%");
+        assert.strictEqual(self.createSpawnRateEntry("spriteChest", { percent: 0.00001, label: "Sprite Chest" }).display, "0.00001%");
+        const stackHtml = self.renderSpawnRateStack(specks);
+        assert.ok(stackHtml.includes("Sprite Chest") && stackHtml.includes("Rare Chest") && stackHtml.includes("Chest") && stackHtml.includes("Supply Drop"));
+        assert.ok(self.renderSpawnRateStack(fortuneChester).includes("Fortune Sprite Chest"));
+    } finally {
+        axios.get = originalGet;
+    }
+}
+
 async function main() {
     await testSeasonFixtures();
     await testInfiniteSeasonCatalog();
     await testFortniteGgBrowserFallbackHook();
     await testModernMiniSeasonCatalog();
+    await testSpawnRatesMasteredCostAndExtraFacts();
     await testChallengeHtmlIsNotInstalled();
     await testRolloverFailuresPreserveCurrentData();
     await testRolloverOrdering();

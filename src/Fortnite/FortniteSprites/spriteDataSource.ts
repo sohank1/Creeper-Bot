@@ -1,4 +1,4 @@
-import cheerio from "cheerio";
+import cheerio, { Cheerio, CheerioAPI } from "cheerio";
 import { createHash } from "crypto";
 import { fetchFortniteGgHtml, FortniteGgHtmlFallback, FortniteSeasonContext, resolveCurrentFortniteSeason } from "./fortniteSeason";
 
@@ -15,6 +15,7 @@ export type SpriteSpawnRates = {
     rareChest?: SpriteSpawnRate;
     chest?: SpriteSpawnRate;
     supplyDrop?: SpriteSpawnRate;
+    [key: string]: SpriteSpawnRate | undefined;
 };
 
 export type SpriteVariant = {
@@ -27,9 +28,11 @@ export type SpriteVariant = {
     starter: boolean;
     variant: SpriteVariantName;
     summonCost: number;
+    masteredSummonCost?: number;
     imageUrl: string;
     effectText: string;
     specialEffectText?: string;
+    extraFacts?: Record<string, string>;
     detailStatus: "complete" | "partial";
     /** Fortnite.GG's season key for the card (for example 41 or 42). */
     sourceSeasonKey?: string;
@@ -119,7 +122,8 @@ function normalizeText(value: string | undefined): string {
 }
 
 function parsePercent(value: string): number {
-    const parsed = parseFloat(value.replace("%", "").replace(",", "").trim());
+    const match = value.replace(/,/g, "").match(/-?\d*\.?\d+/);
+    const parsed = match ? parseFloat(match[0]) : NaN;
     return Number.isFinite(parsed) ? parsed : 0;
 }
 
@@ -128,31 +132,154 @@ function parseNumber(value: string = ""): number {
     return Number.isFinite(parsed) ? parsed : 0;
 }
 
-function parseSpawnRate(value: string | undefined): SpriteSpawnRate | undefined {
+function parseSpawnRate(value: string | undefined, requirePercentSign = false): SpriteSpawnRate | undefined {
     const label = normalizeText(value);
     if (!label || !/[\d.]/.test(label)) return undefined;
+    if (requirePercentSign && !label.includes("%")) return undefined;
     return {
         percent: parsePercent(label),
         label
     };
 }
 
-function resolveFactValue(facts: Record<string, string>, keys: string[]): string | undefined {
-    return keys.map(key => facts[key]).find(value => !!normalizeText(value));
+function normalizeFactKey(key: string): string {
+    return normalizeText(key).replace(/[:\s]+$/g, "").toLowerCase();
 }
 
-function buildSpawnRates(facts: Record<string, string>, fallbackRate: SpriteSpawnRate): SpriteSpawnRates {
-    const spriteChest = parseSpawnRate(resolveFactValue(facts, ["Sprite Chest", "Sprite Chest Chance", "Sprite Chest Spawn Rate"]));
-    const rareChest = parseSpawnRate(resolveFactValue(facts, ["Rare Chest", "Rare Chest Chance", "Rare Chest Spawn Rate"]));
-    const chest = parseSpawnRate(resolveFactValue(facts, ["Chest", "Chest Chance", "Chest Spawn Rate"]));
-    const supplyDrop = parseSpawnRate(resolveFactValue(facts, ["Supply Drop", "Supply Drop Chance", "Supply Drop Spawn Rate"]));
+function normalizeSpawnRateFactKey(key: string): string {
+    const base = normalizeText(key)
+        .replace(/[:\s]+$/g, "")
+        .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+        .toLowerCase()
+        .replace(/\s+(?:spawn\s+rate|spawn\s+chance|chance|rate)$/g, "")
+        .trim();
+    const withoutDropSuffix = /\bsupply\s+drop$/i.test(base)
+        ? base
+        : base.replace(/\s+drop$/i, "").trim();
+    const stripped = withoutDropSuffix
+        .replace(/[^\w\s-]+/g, "")
+        .trim()
+        .replace(/[\s_-]+/g, "-");
+    if (!stripped) return "global";
+    if (stripped === "sprite-chest" || stripped === "sprite-chests" || stripped === "spritechest") return "spriteChest";
+    if (stripped === "rare-chest" || stripped === "rare-chests" || stripped === "rarechest") return "rareChest";
+    if (["chest", "chests", "normal-chest", "regular-chest", "standard-chest", "treasure-chest"].includes(stripped)) return "chest";
+    if (stripped === "supply-drop" || stripped === "supply-drops" || stripped === "supplydrop") return "supplyDrop";
+    if (["global", "overall", "default"].includes(stripped)) return "global";
+    return stripped
+        .replace(/s$/i, (match, offset, full) => /chests$|drops$/i.test(full) ? "" : match)
+        .replace(/-([a-z])/g, (_, char: string) => char.toUpperCase());
+}
 
-    return {
-        ...(spriteChest ? { spriteChest } : {}),
-        ...(rareChest ? { rareChest } : {}),
-        ...(chest ? { chest } : {}),
-        ...(supplyDrop ? { supplyDrop } : {})
-    };
+function resolveFactEntry(
+    facts: Record<string, string>,
+    keys: string[]
+): { rawKey: string; normalizedKey: string; value: string } | undefined {
+    const wanted = new Set(keys.map(normalizeFactKey));
+    for (const [rawKey, value] of Object.entries(facts)) {
+        const normalizedKey = normalizeFactKey(rawKey);
+        if (wanted.has(normalizedKey) && normalizeText(value)) {
+            return { rawKey, normalizedKey, value };
+        }
+    }
+    return undefined;
+}
+
+function resolveFactValue(facts: Record<string, string>, keys: string[]): string | undefined {
+    return resolveFactEntry(facts, keys)?.value;
+}
+
+const KNOWN_FACT_KEYS = new Set([
+    "variant",
+    "location",
+    "summon cost",
+    "mastered summon cost",
+    "master summon cost",
+    "mastered cost",
+    "mastery summon cost",
+    "mastery cost",
+    "chance",
+    "drop chance",
+    "spawn chance",
+    "spawn rate"
+]);
+
+function buildSpawnRates(facts: Record<string, string>): { spawnRates: SpriteSpawnRates; consumedFactKeys: Set<string> } {
+    const spawnRates: SpriteSpawnRates = {};
+    const consumedFactKeys = new Set<string>();
+
+    const canonicalMappings: Array<[string, string[]]> = [
+        ["spriteChest", ["Sprite Chest", "Sprite Chests", "Sprite Chest Chance", "Sprite Chest Drop Chance", "Sprite Chest Spawn Rate", "Sprite Chest Rate"]],
+        ["rareChest", ["Rare Chest", "Rare Chests", "Rare Chest Chance", "Rare Chest Drop Chance", "Rare Chest Spawn Rate", "Rare Chest Rate"]],
+        ["chest", ["Chest", "Chests", "Normal Chest", "Regular Chest", "Standard Chest", "Treasure Chest", "Chest Chance", "Chest Drop Chance", "Chest Spawn Rate", "Chest Rate"]],
+        ["supplyDrop", ["Supply Drop", "Supply Drops", "Supply Drop Chance", "Supply Drop Drop Chance", "Supply Drop Spawn Rate", "Supply Drop Rate"]]
+    ];
+
+    for (const [targetKey, aliases] of canonicalMappings) {
+        const match = resolveFactEntry(facts, aliases);
+        if (!match) continue;
+        const rate = parseSpawnRate(match.value);
+        if (!rate) continue;
+        spawnRates[targetKey] = rate;
+        consumedFactKeys.add(match.normalizedKey);
+    }
+
+    for (const [rawKey, value] of Object.entries(facts)) {
+        const normalizedKey = normalizeFactKey(rawKey);
+        if (consumedFactKeys.has(normalizedKey) || KNOWN_FACT_KEYS.has(normalizedKey)) continue;
+        if (!/\b(chest|chests|supply\s*drops?|drop\s*rates?|drop\s*chances?|spawn\s*rates?|spawn\s*chances?|llama|vault|crate)\b/i.test(rawKey)) continue;
+        const rate = parseSpawnRate(value, true);
+        if (!rate) continue;
+        const canonicalKey = normalizeSpawnRateFactKey(rawKey);
+        if (!spawnRates[canonicalKey]) {
+            spawnRates[canonicalKey] = rate;
+        }
+        consumedFactKeys.add(normalizedKey);
+    }
+
+    return { spawnRates, consumedFactKeys };
+}
+
+function selectPrimarySpawnRate(spawnRates: SpriteSpawnRates, genericRate: SpriteSpawnRate | undefined, fallbackRate: SpriteSpawnRate): SpriteSpawnRate {
+    const themedSpriteChestRates = Object.entries(spawnRates)
+        .filter(([key]) => key !== "spriteChest" && /spritechest$/i.test(key))
+        .map(([, rate]) => rate);
+    const candidates = [
+        spawnRates.spriteChest,
+        ...themedSpriteChestRates,
+        genericRate,
+        spawnRates.rareChest,
+        spawnRates.chest,
+        spawnRates.supplyDrop,
+        ...Object.values(spawnRates),
+        fallbackRate
+    ].filter((rate): rate is SpriteSpawnRate => !!rate);
+
+    return candidates.find(rate => rate.percent > 0) || candidates[0] || fallbackRate;
+}
+
+function extractListCardChanceLabel($: CheerioAPI, card: Cheerio<any>, pills: string[]): string {
+    const pillChance = pills.find(p => p.includes("%"));
+    if (pillChance) return pillChance;
+
+    const attrChance = normalizeText(card.attr("data-chance") || card.attr("data-rate") || card.attr("data-drop-rate"));
+    if (attrChance && /\d/.test(attrChance)) {
+        return attrChance.includes("%") ? attrChance : `${attrChance}%`;
+    }
+
+    const explicitChance = normalizeText(
+        card.find("[data-chance], [data-rate], .sprite-chance, .sprite-rate, .sprite-drop-rate").first().text()
+    );
+    if (explicitChance && /\d/.test(explicitChance)) {
+        return explicitChance.includes("%") ? explicitChance : `${explicitChance}%`;
+    }
+
+    const candidateTexts = card
+        .find(".sprite-pills, .sprite-meta, .sprite-badges, .sprite-footer, span, div, b, strong")
+        .map((_, el) => normalizeText($(el).clone().children().remove().end().text()))
+        .get();
+    const standalonePercent = candidateTexts.find(text => /^<?\s*\d[\d.,]*\s*%$/.test(text));
+    return standalonePercent || "0%";
 }
 
 function toVariantBase(item: SpriteListItem) {
@@ -198,7 +325,7 @@ function parseListPage(html: string, seasonKey?: string): { items: SpriteListIte
         const imageUrl = normalizeImageUrl(absoluteUrl(card.find(".sprite-art img").first().attr("src")));
         const pills = card.find(".sprite-pill").map((__, pill) => normalizeText($(pill).text())).get();
         const rarity = (pills.find(p => ["rare", "epic", "legendary", "mythic", "special"].includes(p.toLowerCase())) || card.attr("data-rarity") || "rare").toLowerCase() as SpriteRarity;
-        const chanceLabel = pills.find(p => p.includes("%")) || "0%";
+        const chanceLabel = extractListCardChanceLabel($, card, pills);
         const starter = pills.some(p => p.toLowerCase() === "starter");
         const sourceSeasonKey = normalizeText(card.attr("data-season")) || undefined;
         const isUnreleased = card.attr("data-unreleased") === "1";
@@ -254,16 +381,56 @@ async function fetchDetail(item: SpriteListItem, browserFallback?: FortniteGgHtm
         const facts: Record<string, string> = {};
 
         panel.find(".sprite-fact").each((_, el) => {
-            const key = normalizeText($(el).find("span").first().text());
-            const value = normalizeText($(el).find("b").first().text());
-            if (key) facts[key] = value;
+            const fact = $(el);
+            const rawKey = normalizeText(fact.find("span, dt, th, .sprite-fact-label").first().text());
+            const key = rawKey.replace(/[:\s]+$/g, "");
+            let value = normalizeText(fact.find("b, strong, dd, td, .sprite-fact-value").first().text());
+            if (!value) {
+                const children = fact.children();
+                if (children.length >= 2) {
+                    value = normalizeText(children.eq(1).text());
+                } else if (rawKey) {
+                    value = normalizeText(fact.text().replace(rawKey, ""));
+                }
+            }
+            if (key && value) facts[key] = value;
+        });
+
+        panel.find(".sprite-rates tr, .sprite-drop-rates tr, .sprite-chances tr, .sprite-spawn-rates tr, .sprite-rate-row, .sprite-chance-row, .sprite-drop-rate").each((_, el) => {
+            const row = $(el);
+            const key = normalizeText(row.find("th, td, span, em, .label").first().text()).replace(/[:\s]+$/g, "");
+            const value = normalizeText(row.find("b, strong, td, .value").last().text());
+            if (!key || !value || key === value || facts[key]) return;
+            if (value.includes("%")) facts[key] = value;
         });
 
         const relatedNames = $(".sprite-related .sprite-name").map((_, el) => normalizeText($(el).text())).get();
-        const variant = normalizeText(facts["Variant"]) || "Base";
-        const spawnRates = buildSpawnRates(facts, fallbackRate);
-        const primaryRate = spawnRates.spriteChest || parseSpawnRate(facts["Chance"]) || fallbackRate;
-        const summonCost = parseNumber(facts["Summon Cost"]);
+        const variant = normalizeText(resolveFactValue(facts, ["Variant"])) || "Base";
+        const { spawnRates, consumedFactKeys } = buildSpawnRates(facts);
+        const genericRate = parseSpawnRate(resolveFactValue(facts, ["Chance", "Drop Chance", "Spawn Chance", "Spawn Rate"]));
+        const detailMetaPills = panel.find(".sprite-meta .sprite-pill").map((_, pill) => normalizeText($(pill).text())).get();
+        const detailMetaRate = parseSpawnRate(detailMetaPills.find(p => p.includes("%")), true);
+        const effectiveFallbackRate = (detailMetaRate && (fallbackRate.percent === 0 || detailMetaRate.percent > 0))
+            ? detailMetaRate
+            : fallbackRate;
+        const primaryRate = selectPrimarySpawnRate(spawnRates, genericRate, effectiveFallbackRate);
+        const summonCost = parseNumber(resolveFactValue(facts, ["Summon Cost"]));
+        const masteredSummonCostRaw = resolveFactValue(facts, [
+            "Mastered Summon Cost",
+            "Master Summon Cost",
+            "Mastered Cost",
+            "Mastery Summon Cost",
+            "Mastery Cost"
+        ]);
+        const masteredSummonCost = masteredSummonCostRaw && /\d/.test(masteredSummonCostRaw)
+            ? parseNumber(masteredSummonCostRaw)
+            : undefined;
+        const extraFacts: Record<string, string> = {};
+        for (const [rawKey, value] of Object.entries(facts)) {
+            const normalizedKey = normalizeFactKey(rawKey);
+            if (consumedFactKeys.has(normalizedKey) || KNOWN_FACT_KEYS.has(normalizedKey)) continue;
+            extraFacts[rawKey] = value;
+        }
 
         return {
             ...toVariantBase(item),
@@ -272,6 +439,8 @@ async function fetchDetail(item: SpriteListItem, browserFallback?: FortniteGgHtm
             spawnRates,
             variant,
             summonCost,
+            ...(masteredSummonCost !== undefined ? { masteredSummonCost } : {}),
+            ...(Object.keys(extraFacts).length > 0 ? { extraFacts } : {}),
             // Fortnite.GG has used both a separate level-scaling block and a
             // single block containing the complete description. Keep the
             // first block as the effect and preserve every remaining block in
@@ -279,7 +448,7 @@ async function fetchDetail(item: SpriteListItem, browserFallback?: FortniteGgHtm
             effectText: descriptions[0] || "",
             specialEffectText,
             levelScaling: descriptions.slice(1).join(" "),
-            location: facts["Location"] || "",
+            location: resolveFactValue(facts, ["Location"]) || "",
             familyName: inferFamilyName(item.name, variant, relatedNames),
             detailStatus: "complete"
         };
@@ -382,10 +551,9 @@ export function validateSpriteData(data: SpriteDataFile) {
             throw new Error(`Invalid sprite variant ${variant.id}.`);
         }
         if (variant.spawnRates) {
-            validateSpawnRate(variant.spawnRates.spriteChest, "sprite chest", variant.id);
-            validateSpawnRate(variant.spawnRates.rareChest, "rare chest", variant.id);
-            validateSpawnRate(variant.spawnRates.chest, "chest", variant.id);
-            validateSpawnRate(variant.spawnRates.supplyDrop, "supply drop", variant.id);
+            for (const [key, rate] of Object.entries(variant.spawnRates)) {
+                validateSpawnRate(rate, key, variant.id);
+            }
         }
     }
 }
