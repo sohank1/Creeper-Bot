@@ -6303,7 +6303,27 @@ export class FortniteSprites {
             "lil-flacko": "🕶️",
             "lil-uzi-vert-jr": "🏴‍☠️",
             plundarrgh: "💀",
-            "transponder-snail": "🐌"
+            "transponder-snail": "🐌",
+            // Chapter 7 Mini Season (archived)
+            "mini-miku": "🎤",
+            squiplash: "🐙",
+            "sir-oscar-the-second": "🐯",
+            zee: "⚛️",
+            // Chapter 8 Season 1 (Infinite)
+            dirk: "🥷",
+            maddival: "⚔️",
+            stitchup: "🩺",
+            nox: "⏱️",
+            specks: "🦉",
+            fixem: "🔧",
+            burdie: "🐣",
+            fin: "⬆️",
+            cammo: "🔫",
+            durrry: "🍔",
+            pepp: "🌶️",
+            glitch: "📺",
+            chiri: "📣",
+            snowbud: "⛄"
         };
         return familyKey ? emojis[familyKey] || "🧚" : "🧚";
     }
@@ -6334,7 +6354,11 @@ export class FortniteSprites {
             "Bounty Hunter": "🎯",
             "Trick or Treat": "🎃",
             Fortune: "💎",
-            Cursed: "👻"
+            Cursed: "👻",
+            Frozen: "❄️",
+            Infinite: "♾️",
+            "Special Event": "🌠",
+            Reaper: "⚰️"
         };
         return variant ? emojis[variant] || "🧩" : "🎭";
     }

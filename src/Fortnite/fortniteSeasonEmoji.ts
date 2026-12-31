@@ -6,7 +6,8 @@ const FORTNITE_SEASON_EMOJIS: Record<number, Record<number, string>> = {
     4: { 1: "🏰", 2: "🏣", 3: "🌴", 4: "🧛", 5: "⏪" },
     5: { 1: "🚇", 2: "🏛️", 3: "🎸", 4: "🟢", 5: "🎤" },
     6: { 1: "🎎", 2: "🥒", 3: "⭐", 4: "🦸♂️", 5: "🪲", 6: "📺" },
-    7: { 1: "🏝️", 2: "⚔️", 3: "🏃", 4: "🎮" }
+    7: { 1: "🏝️", 2: "⚔️", 3: "🏃", 4: "🎮" },
+    8: { 1: "♾️" }
 };
 
 const FORTNITE_MINI_SEASON_EMOJIS: Record<number, Record<string, string>> = {
@@ -25,9 +26,10 @@ export function getFortniteSeasonEmoji(chapter: number, season: number | string)
 
 /** The Twemoji asset URL used by the Fortnite sprites UI for a season emoji. */
 export function getFortniteSeasonEmojiAssetUrl(emoji: string): string {
+    const keepVariationSelector = emoji.includes("\u200d");
     const codepoints = Array.from(emoji)
         .map(character => character.codePointAt(0)?.toString(16))
-        .filter(Boolean)
+        .filter((codepoint): codepoint is string => Boolean(codepoint) && (keepVariationSelector || codepoint !== "fe0f"))
         .join("-");
     return `https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/svg/${codepoints}.svg`;
 }
